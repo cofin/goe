@@ -6,7 +6,7 @@
 from pathlib import Path
 from typing import Literal
 
-import duckdb
+from vertebra._duckdb import SyncDuckDBCursor
 
 from goe.offload.transport.duckdb.engine import sql_string_literal
 from goe.typing import FrozenBaseStruct
@@ -52,7 +52,7 @@ class StagedFileManifest(FrozenBaseStruct, frozen=True, kw_only=True):
 
 
 class DuckDBParquetWriter:
-    """Streams a DuckDB SQL relation or registered Arrow view to Parquet files and returns a StagedFileManifest."""
+    """Streams a DuckDB SQL relation or staging table to Parquet files and returns a StagedFileManifest."""
 
     def __init__(self, options: ParquetWriteOptions | None = None) -> None:
         self._options = options or ParquetWriteOptions()
@@ -80,19 +80,19 @@ class DuckDBParquetWriter:
 
     def write_relation(
         self,
-        cursor: duckdb.DuckDBPyConnection,
+        cursor: SyncDuckDBCursor,
         relation_sql: str,
         target_uri: str,
     ) -> StagedFileManifest:
         """Execute COPY ... TO, verify footer row counts, and return a StagedFileManifest."""
         copy_sql = self.build_copy_sql(relation_sql, target_uri)
         rows = cursor.execute(copy_sql).fetchall()
-        written_uris = self._extract_written_uris(rows, target_uri)
+        written_uris = self._extract_written_uris(cursor, rows, target_uri)
         staged_files: list[StagedParquetFile] = []
         total_rows = 0
         total_bytes = 0
         for uri in written_uris:
-            file_rows = self._read_footer_row_count(cursor, uri)
+            file_rows = self.read_footer_row_count(cursor, uri)
             file_bytes = self._read_local_file_size(uri)
             staged_files.append(StagedParquetFile(uri=uri, row_count=file_rows, size_bytes=file_bytes))
             total_rows += file_rows
@@ -106,8 +106,20 @@ class DuckDBParquetWriter:
         )
 
     @staticmethod
-    def _extract_written_uris(rows: list[tuple[object, ...]], fallback_uri: str) -> list[str]:
-        """Extract file URI strings returned by DuckDB COPY ... (RETURN_FILES true)."""
+    def read_footer_row_count(cursor: SyncDuckDBCursor, file_uri: str) -> int:
+        """Return the total row count recorded in the Parquet footer for file_uri."""
+        rows = cursor.execute(
+            f"SELECT COALESCE(SUM(num_rows), 0)::BIGINT FROM parquet_file_metadata({sql_string_literal(file_uri)});"
+        ).fetchall()
+        return int(rows[0][0]) if rows and rows[0] and rows[0][0] is not None else 0
+
+    @staticmethod
+    def _extract_written_uris(
+        cursor: SyncDuckDBCursor,
+        rows: list[tuple[object, ...]],
+        fallback_uri: str,
+    ) -> list[str]:
+        """Resolve Parquet file URIs returned by DuckDB COPY or written under fallback_uri."""
         uris: list[str] = []
         for row in rows:
             for cell in row:
@@ -115,19 +127,22 @@ class DuckDBParquetWriter:
                     uris.append(cell)
                 elif isinstance(cell, (list, tuple)):
                     uris.extend(str(item) for item in cell if item)
-        if not uris and not fallback_uri.endswith("/"):
+        if uris:
+            return uris
+        if "://" not in fallback_uri:
             local = Path(fallback_uri)
             if local.is_file():
-                uris.append(fallback_uri)
-        return uris
-
-    @staticmethod
-    def _read_footer_row_count(cursor: duckdb.DuckDBPyConnection, file_uri: str) -> int:
-        """Return the total row count recorded in the Parquet footer for file_uri."""
-        rows = cursor.execute(
-            f"SELECT COALESCE(SUM(num_rows), 0)::BIGINT FROM parquet_file_metadata({sql_string_literal(file_uri)});"
+                return [fallback_uri]
+            if local.is_dir():
+                return [str(p) for p in sorted(local.glob("*.parquet")) if p.is_file()]
+            return []
+        if fallback_uri.lower().endswith(".parquet") and not fallback_uri.endswith("/"):
+            return [fallback_uri]
+        glob_pattern = f"{fallback_uri.rstrip('/')}/*.parquet"
+        glob_rows = cursor.execute(
+            f"SELECT file FROM glob({sql_string_literal(glob_pattern)}) ORDER BY file;"
         ).fetchall()
-        return int(rows[0][0]) if rows and rows[0] and rows[0][0] is not None else 0
+        return [str(r[0]) for r in glob_rows if r and r[0]]
 
     @staticmethod
     def _read_local_file_size(file_uri: str) -> int:

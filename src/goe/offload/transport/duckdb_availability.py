@@ -8,7 +8,6 @@ The checks need no network access; extension download and load errors surface wh
 
 from typing import TYPE_CHECKING, Any
 
-import duckdb
 from packaging.version import Version
 
 from goe.offload.offload_constants import DBTYPE_BIGQUERY, FILE_STORAGE_FORMAT_PARQUET
@@ -21,6 +20,7 @@ from goe.offload.schema.column_spec import (
     ORACLE_TYPE_NCLOB,
     ORACLE_TYPE_XMLTYPE,
 )
+from goe.offload.transport.duckdb.engine import DuckDBClientError, duckdb_engine_version
 from goe.offload.transport.duckdb_constants import MIN_SUPPORTED_DUCKDB_VERSION
 
 if TYPE_CHECKING:
@@ -28,18 +28,7 @@ if TYPE_CHECKING:
     from goe.offload.offload_messages import OffloadMessages
     from goe.offload.offload_source_table import OffloadSourceTableInterface
 
-DUCKDB_SUPPORTED_FS_SCHEMES: frozenset[str] = frozenset(
-    {
-        "gs",
-        "s3",
-        "s3a",
-        "az",
-        "abfs",
-        "abfss",
-        "wasb",
-        "wasbs",
-    }
-)
+DUCKDB_SUPPORTED_FS_SCHEMES: frozenset[str] = frozenset({"gs"})
 DUCKDB_UNSUPPORTED_ORACLE_TYPES: frozenset[str] = frozenset(
     {
         ORACLE_TYPE_BLOB,
@@ -68,11 +57,16 @@ def duckdb_unavailable_reason(
     if config.offload_staging_format != FILE_STORAGE_FORMAT_PARQUET:
         return f"DUCKDB transport requires OFFLOAD_STAGING_FORMAT=PARQUET, found: {config.offload_staging_format}"
     required_version = config.offload_transport_duckdb_version or MIN_SUPPORTED_DUCKDB_VERSION
-    if Version(required_version) < Version(MIN_SUPPORTED_DUCKDB_VERSION) or Version(duckdb.__version__) < Version(
+    try:
+        installed_version = duckdb_engine_version()
+    except DuckDBClientError as exc:
+        return f"Embedded DuckDB engine in vertebra._duckdb is unavailable: {exc}"
+    normalized_installed = installed_version.split("-", maxsplit=1)[0]
+    if Version(required_version) < Version(MIN_SUPPORTED_DUCKDB_VERSION) or Version(normalized_installed) < Version(
         required_version
     ):
         return (
-            f"Installed DuckDB {duckdb.__version__} does not satisfy "
+            f"Installed DuckDB {installed_version} does not satisfy "
             f"OFFLOAD_TRANSPORT_DUCKDB_VERSION={required_version} (minimum {MIN_SUPPORTED_DUCKDB_VERSION})"
         )
     if offload_source_table is not None:
@@ -98,6 +92,7 @@ def is_duckdb_available(
 
     offload_operation is accepted for parity with the other availability functions.
     """
+    del offload_operation
     reason = duckdb_unavailable_reason(config, offload_source_table)
     if reason and messages:
         messages.log(reason, detail=VVERBOSE)

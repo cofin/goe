@@ -122,45 +122,84 @@ def test_node_heartbeat_immutability_and_expiration() -> None:
 
 
 def test_job_queue_sql_loader_and_oracle_exclusivity_ddl() -> None:
-    """Verify SQLFileLoader parses job_queue.sql with only Oracle named queries and function-based unique index."""
+    """Verify SQLFileLoader parses job_queue.sql with GOE_QUEUE_* Oracle named queries and DDL."""
     loader = SQLFileLoader()
     loader.load_sql(JOB_QUEUE_SQL_PATH)
 
     required_queries = {
         "oracle_probe_tables",
+        "oracle_ddl_jobs_table",
+        "oracle_ddl_jobs_claim_ix",
+        "oracle_ddl_jobs_stale_ix",
+        "oracle_ddl_jobs_terminal_ix",
+        "oracle_ddl_jobs_created_ix",
+        "oracle_ddl_leases_table",
+        "oracle_ddl_unique_keys_table",
+        "oracle_ddl_endpoints_table",
         "oracle_insert_job",
-        "oracle_claim_pending_jobs",
+        "oracle_claim_ready_jobs",
         "oracle_mark_claimed",
         "oracle_mark_running",
         "oracle_renew_lease",
+        "oracle_release_job",
+        "oracle_ack_job",
+        "oracle_nack_retry_job",
+        "oracle_nack_dead_letter_job",
         "oracle_mark_terminal",
-        "oracle_reap_expired_to_pending",
-        "oracle_reap_expired_to_dead_letter",
-        "oracle_reap_expired_to_cancelled",
-        "oracle_cancel_pending_or_claimed_job",
-        "oracle_request_cancel_running_job",
+        "oracle_cancel_ready_job",
+        "oracle_request_cancel_claimed_job",
         "oracle_mark_cancelled",
-        "oracle_get_job",
+        "oracle_cancel_by_job_id",
+        "oracle_interrupt_job",
+        "oracle_reap_expired_to_cancelled",
+        "oracle_reap_expired_to_ready",
+        "oracle_reap_expired_to_dead_letter",
+        "oracle_cleanup_terminal_unique_keys",
+        "oracle_promote_scheduled",
+        "oracle_get_job_by_execution_id",
+        "oracle_get_job_by_id",
         "oracle_get_active_job_for_table",
+        "oracle_get_entry_by_key",
         "oracle_list_jobs",
+        "oracle_list_entries",
+        "oracle_purge_terminal_jobs",
+        "oracle_purge_terminal_jobs_limited",
+        "oracle_expire_overdue",
+        "oracle_expire_overdue_limited",
+        "oracle_assign_worker",
+        "oracle_pop_dead_letter_select",
+        "oracle_delete_dead_letter",
+        "oracle_reserve_identity",
+        "oracle_get_reservation",
+        "oracle_lookup_active_execution_for_unique_key",
+        "oracle_reset_identity",
+        "oracle_reset_identity_fenced",
+        "oracle_delete_unique_keys_for_job",
+        "oracle_purge_expired_unique_keys",
+        "oracle_reserve_unique_key",
+        "oracle_acquire_lease",
+        "oracle_release_lease",
         "oracle_upsert_heartbeat",
         "oracle_list_active_heartbeats",
-        "oracle_ddl_jobs_table",
-        "oracle_ddl_active_table_uq",
-        "oracle_ddl_status_idx",
-        "oracle_ddl_endpoints_table",
     }
     available_queries = set(loader.list_queries())
     assert available_queries == required_queries
     assert not any(name.startswith("sqlite_") for name in available_queries)
 
-    oracle_ddl = loader.get_sql("oracle_ddl_jobs_table").raw_sql.upper()
+    oracle_ddl = loader.get_sql("oracle_ddl_jobs_table", repo_user="GOE_REPO").raw_sql.upper()
+    assert "GOE_QUEUE_JOBS" in oracle_ddl
     assert "CANCEL_REQUESTED" in oracle_ddl
+    assert "VERTEBRA_" not in oracle_ddl
 
-    oracle_claim_sql = loader.get_sql("oracle_claim_pending_jobs").raw_sql.upper()
+    oracle_claim_sql = loader.get_sql("oracle_claim_ready_jobs", repo_user="GOE_REPO").raw_sql.upper()
     assert "FOR UPDATE SKIP LOCKED" in oracle_claim_sql
     assert "AND CANCEL_REQUESTED = 0" in oracle_claim_sql
     assert "FETCH FIRST" not in oracle_claim_sql
 
-    oracle_uq_sql = loader.get_sql("oracle_ddl_active_table_uq").raw_sql.upper()
-    assert "CASE WHEN STATUS IN ('PENDING', 'CLAIMED', 'RUNNING') THEN TABLE_KEY END" in oracle_uq_sql
+    oracle_unique_keys_ddl = loader.get_sql("oracle_ddl_unique_keys_table", repo_user="GOE_REPO").raw_sql.upper()
+    assert "GOE_QUEUE_UNIQUE_KEYS" in oracle_unique_keys_ddl
+    assert "PRIMARY KEY (UNIQUE_KEY)" in oracle_unique_keys_ddl
+
+    oracle_leases_ddl = loader.get_sql("oracle_ddl_leases_table", repo_user="GOE_REPO").raw_sql.upper()
+    assert "GOE_QUEUE_LEASES" in oracle_leases_ddl
+    assert "PRIMARY KEY (LEASE_KEY)" in oracle_leases_ddl

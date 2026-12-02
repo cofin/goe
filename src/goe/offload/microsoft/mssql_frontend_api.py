@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2016 The GOE Authors
+# SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
 """MSSQLFrontendApi: Library for logic/interaction with an MSSQL frontend."""
@@ -61,26 +61,29 @@ def build_mssql_config(
     database: str,
     username: str,
     password: str,
+    appname: str = FRONTEND_TRACE_MODULE,
 ) -> Any:
-    """Build a pooled SQLSpec MssqlPythonConfig for SQL Server connections."""
+    """Build a pooled Vertebra SQLSpec MSSQLSyncConfig for SQL Server connections."""
     assert server
     assert port
     assert database
     assert username
     assert password
-    ensure_module("mssql_python", extra="sql_server")
-    mssql_adapter = ensure_module("sqlspec.adapters.mssql_python", extra="sql_server")
-    pool_params = mssql_adapter.MssqlPythonPoolParams(
-        server=server,
+    ensure_module("vertebra._mssql", extra="sql_server")
+    mssql_adapter = ensure_module("vertebra.extensions.sqlspec.adapters.mssql", extra="sql_server")
+    pool_params = mssql_adapter.MSSQLPoolParams(
+        host=server,
         port=int(port),
         database=database,
         user=username,
         password=password,
         trust_server_certificate=True,
+        application_name=appname,
     )
-    return mssql_adapter.MssqlPythonConfig(
+    return mssql_adapter.MSSQLSyncConfig(
         connection_config=pool_params,
         observability_config=build_db_observability_config(),
+        share_pool=False,
     )
 
 
@@ -92,9 +95,9 @@ def setup_mssql_session(
     password: str,
     appname: str = FRONTEND_TRACE_MODULE,
 ) -> Any:
-    """Create and return a SQL Server connection via MssqlPythonConfig."""
+    """Create and return a SQL Server connection via MSSQLSyncConfig."""
     logger.debug('Connecting to DB "%s" as %s', database, username)
-    config = build_mssql_config(server, port, database, username, password)
+    config = build_mssql_config(server, port, database, username, password, appname=appname)
     return config.create_connection()
 
 
@@ -127,7 +130,7 @@ def mssql_column_from_dictionary_row(attribute_list: Sequence[Any]) -> ColumnSpe
 
 
 class MSSQLFrontendApi(FrontendApiInterface):
-    """MSSQL FrontendApi implementation backed by MssqlPythonConfig and named catalog SQL."""
+    """MSSQL FrontendApi implementation backed by MSSQLSyncConfig and named catalog SQL."""
 
     def __init__(
         self,
@@ -218,7 +221,7 @@ class MSSQLFrontendApi(FrontendApiInterface):
         raise NotImplementedError("MSSQL execute_function not implemented.")
 
     def format_query_parameter(self, param_name: str) -> str:
-        """Return qmark placeholder expected by mssql-python."""
+        """Return qmark placeholder rewritten to @P1..@Pn by Vertebra TDS."""
         return "?"
 
     def frontend_db_name(self) -> str:
@@ -392,6 +395,33 @@ class MSSQLFrontendApi(FrontendApiInterface):
         )
         return bool(row)
 
+    def select_to_arrow(
+        self,
+        sql: str,
+        query_params: Any = None,
+        *,
+        return_format: str = "table",
+        batch_size: int | None = None,
+        log_level: int | None = VVERBOSE,
+    ) -> Any:
+        """Execute a SQL Server query and return an Arrow payload via MSSQLSyncConfig."""
+        assert sql
+        if self._dry_run:
+            self._log_or_not(f"{self._sql_engine_name} SQL: {sql}", log_level=log_level)
+            return None
+        self._log_or_not(f"{self._sql_engine_name} SQL: {sql}", log_level=log_level)
+        native_params = self._to_native_query_params(query_params) if query_params else ()
+        with self._session_scope() as session:
+            arrow_kwargs: dict[str, Any] = {"return_format": return_format}
+            if batch_size is not None:
+                arrow_kwargs["batch_size"] = batch_size
+            result = (
+                session.select_to_arrow(sql, native_params, **arrow_kwargs)
+                if native_params
+                else session.select_to_arrow(sql, **arrow_kwargs)
+            )
+            return result.data if hasattr(result, "data") else result
+
     def _close_cursor(self) -> None:
         if self._db_conn and self._db_curs:
             try:
@@ -521,7 +551,7 @@ class MSSQLFrontendApi(FrontendApiInterface):
         trace_action: str | None = None,
         as_dict: bool = False,
     ) -> Any:
-        """Run a query, fetch, and return the results via MssqlPythonConfig or an existing connection."""
+        """Run a query, fetch, and return the results via MSSQLSyncConfig or an existing connection."""
         assert sql
 
         if self._dry_run and not_when_dry_running:
@@ -560,11 +590,37 @@ class MSSQLFrontendApi(FrontendApiInterface):
                     self._db_curs.execute(sql, native_params)
                 else:
                     self._db_curs.execute(sql)
+                columns = (
+                    self._cursor_projection(self._db_curs)
+                    if as_dict
+                    and fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE)
+                    and getattr(self._db_curs, "description", None)
+                    else None
+                )
                 if fetch_action == FETCH_ACTION_ALL:
-                    rows = self._db_curs.fetchall()
+                    fetched_rows = self._db_curs.fetchall()
+                    rows = (
+                        [
+                            self._cursor_row_to_dict(columns, row)
+                            if columns is not None
+                            else self._coerce_row(row, as_dict=True)
+                            for row in fetched_rows
+                        ]
+                        if as_dict
+                        else fetched_rows
+                    )
                 elif fetch_action == FETCH_ACTION_ONE:
-                    fetched = self._db_curs.fetchall()
-                    rows = fetched[0] if fetched else fetched
+                    fetched_one = self._db_curs.fetchone()
+                    if fetched_one is None:
+                        rows = None
+                    elif as_dict:
+                        rows = (
+                            self._cursor_row_to_dict(columns, fetched_one)
+                            if columns is not None
+                            else self._coerce_row(fetched_one, as_dict=True)
+                        )
+                    else:
+                        rows = fetched_one
                 else:
                     rows = None
             finally:

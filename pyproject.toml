@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [build-system]
-build-backend = "hatchling.build"
-requires = ["hatchling"]
+build-backend = "uv_build"
+requires = ["uv_build>=0.13.0,<0.14.0"]
 
 [project]
 name = "goe-framework"
@@ -26,22 +26,20 @@ dependencies = [
     # Core packages
     "pyarrow",
     "avro",
+    "certifi>=2024.8.30",
     "cryptography",
     "filelock",
     "jinja2>=3.1.4",
     "numpy",
     "msgspec>=0.22.0",
     "opentelemetry-api>=1.40.0",
-    "sqlspec[performance,oracledb,adbc,duckdb]>=0.68.0",
+    "sqlspec[performance,oracledb]>=0.74.2",
+    "vertebra-core[oracle,bigquery,duckdb,storage,uvloop]>=0.8.0",
     "requests",
     "urllib3",
-    # For Cloud storage
-    "google-cloud-storage",
-    "boto3",
-    "azure-storage-blob",
-    # For Oracle frontend
+    # For Oracle thick/proxy fallback
     "oracledb",
-    # For BigQuery backend
+    # For BigQuery control-plane metadata & CMEK
     "google-cloud-bigquery",
     "google-cloud-kms",
     "python-dotenv",
@@ -49,14 +47,6 @@ dependencies = [
     "click>=8.1.7",
     "rich>=13.7.1",
     "rich-click>=1.8.0",
-    # GOE Listener packages
-    "uvloop",
-    "httptools",
-    "httpx2>=2.16.0",
-    "litestar>=2.25.0",
-    "litestar-security>=0.6.0",
-    "litestar-autowire>=0.2.0",
-    "litestar-mcp>=0.16.0",
 ]
 
 [project.scripts]
@@ -78,22 +68,22 @@ snowflake = [
 ]
 sql_server = [
     # For SQL Server frontend
-    "mssql-python",
+    "vertebra-core[mssql]>=0.8.0",
 ]
 mssql = [
-    "mssql-python",
+    "vertebra-core[mssql]>=0.8.0",
 ]
 synapse = [
-    "pyodbc",
+    "vertebra-core[mssql]>=0.8.0",
 ]
 sqlspec = [
-    "sqlspec[performance,oracledb,adbc,duckdb]>=0.68.0",
+    "sqlspec[performance,oracledb]>=0.74.2",
 ]
 otel = [
+    "vertebra-core[opentelemetry]>=0.8.0",
     "opentelemetry-sdk>=1.40.0",
     "opentelemetry-exporter-otlp-proto-grpc>=1.40.0",
     "opentelemetry-exporter-otlp-proto-http>=1.40.0",
-    "opentelemetry-instrumentation-asgi>=0.61b0",
 ]
 all = [
     "hdfs",
@@ -101,14 +91,12 @@ all = [
     "requests-kerberos",
     "thrift-sasl",
     "snowflake-connector-python",
-    "mssql-python",
-    "pyodbc",
-    "sqlspec[performance,oracledb,adbc,duckdb]>=0.68.0",
+    "vertebra-core[mssql,opentelemetry]>=0.8.0",
+    "sqlspec[performance,oracledb]>=0.74.2",
 ]
 
 [dependency-groups]
 dev = [
-    "bump2version",
     { include-group = "lint" },
     { include-group = "test" },
     { include-group = "docs" },
@@ -119,11 +107,9 @@ test = [
     "pytest-cov>=5.0.0",
     "pytest-xdist>=3.6.0",
     "pytest-mock",
-    "filelock>=3.0.0",
     "opentelemetry-sdk>=1.40.0",
     "opentelemetry-exporter-otlp-proto-grpc>=1.40.0",
     "opentelemetry-exporter-otlp-proto-http>=1.40.0",
-    "opentelemetry-instrumentation-asgi>=0.61b0",
 ]
 lint = [
     "mypy>=1.13.0",
@@ -146,18 +132,8 @@ build = [
 managed = true
 package = true
 
-[tool.hatch.metadata]
-allow-direct-references = true
-
-[tool.hatch.build]
-dev-mode-dirs = ["src/"]
-sources = ["src"]
-
-[tool.hatch.build.targets.sdist]
-exclude = [".github", "docs"]
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/goe"]
+[tool.uv.build-backend]
+module-name = "goe"
 
 [tool.bumpversion]
 current_version = "1.1.0"
@@ -312,6 +288,7 @@ module = [
     "goe.config.gcp_credentials",
     "goe.connect.*",
     "goe.observability.*",
+    "goe.listener.*",
 ]
 disallow_any_generics = true
 disallow_untyped_decorators = true

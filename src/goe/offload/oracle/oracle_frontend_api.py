@@ -19,6 +19,7 @@ import msgspec
 import oracledb as cxo
 from numpy import datetime64
 from sqlspec.core.sqlcommenter import SQLCommenterContext
+from vertebra._oracle import OracleOutBindVar, SyncOracleClient, SyncOracleCursor
 
 from goe.offload import offload_constants
 from goe.offload.frontend_api import (
@@ -217,15 +218,11 @@ class OracleFrontendApi(FrontendApiInterface):
         return [_[0] for _ in rows or []]
 
     def create_new_connection(self, user_name, user_password, trace_action_override=None):
+        """Open a standalone Oracle connection for ``user_name`` routed through ``OracleDatabaseRegistry``."""
         self._debug("Making new connection with user %s" % user_name)
-        client = cxo.connect(
-            user=user_name,
-            password=user_password,
-            dsn=self._connection_options.rdbms_dsn,
-        )
-        client.module = FRONTEND_TRACE_MODULE
-        client.action = trace_action_override or self._trace_action
-        return client
+        registry = self._registry or OracleDatabaseRegistry.for_options(self._connection_options)
+        action = self.v_session_safe_action(trace_action_override or self._trace_action)
+        return registry.connect_user(user_name, user_password, action=action)
 
     def enclose_identifier(self, identifier):
         if identifier is None:
@@ -516,14 +513,32 @@ class OracleFrontendApi(FrontendApiInterface):
         self._open_cursor()
         try:
             assert self._db_curs is not None
-            low = self._db_curs.var(cxo.DB_TYPE_DATE)
-            high = self._db_curs.var(cxo.DB_TYPE_DATE)
-            self._db_curs.callproc(
-                "offload.get_column_low_high_dates",
-                [schema, table_name, column_name, low, high],
-            )
-            low_val = low.getvalue() if low else None
-            high_val = high.getvalue() if high else None
+            if self._is_ttc_cursor(self._db_conn, self._db_curs, required_oracledb_method="callproc"):
+                plsql = (
+                    "BEGIN offload.get_column_low_high_dates("
+                    ":owner, :table_name, :column_name, :low_date, :high_date"
+                    "); END;"
+                )
+                binds = {"owner": schema, "table_name": table_name, "column_name": column_name}
+                exec_result = self._db_curs.execute(
+                    plsql,
+                    binds,
+                    out_binds={"low_date": "DATE", "high_date": "DATE"},
+                )
+                out_payload = getattr(self._db_curs, "out_binds", None)
+                if out_payload is None:
+                    out_payload = getattr(exec_result, "out_binds", None)
+                low_val = self._extract_out_bind(out_payload, "low_date", position=0)
+                high_val = self._extract_out_bind(out_payload, "high_date", position=1)
+            else:
+                low = self._db_curs.var(cxo.DB_TYPE_DATE)
+                high = self._db_curs.var(cxo.DB_TYPE_DATE)
+                self._db_curs.callproc(
+                    "offload.get_column_low_high_dates",
+                    [schema, table_name, column_name, low, high],
+                )
+                low_val = low.getvalue() if low else None
+                high_val = high.getvalue() if high else None
             return (
                 datetime64(low_val) if low_val is not None else None,
                 datetime64(high_val) if high_val is not None else None,
@@ -532,13 +547,15 @@ class OracleFrontendApi(FrontendApiInterface):
             self._close_cursor()
 
     def oracle_get_type_object(self, type_owner_name):
-        """Returns a oracledb type object.
-        Only ever likely to be implemented for Oracle hence the name of the method and absence of abstractmethod.
-        Wanted the code in here so oracledb is not directly exposed to higher level APIs, although you could
-        argue that returning the type object is just as bad.
-        """
+        """Return an oracledb type object, raising FrontendApiException when unavailable on TTC connections."""
         assert self._db_conn is not None
-        ora_type = self._db_conn.gettype(type_owner_name)
+        gettype_fn = getattr(self._db_conn, "gettype", None)
+        if self._is_ttc_connection(self._db_conn) or not callable(gettype_fn):
+            raise FrontendApiException(
+                f"Oracle object type lookup ({type_owner_name}) requires an oracledb connection; "
+                "gettype() is not available on TTC connections"
+            )
+        ora_type = gettype_fn(type_owner_name)
         return ora_type.newobject()
 
     def parallel_query_hint(self, query_parallelism):
@@ -612,7 +629,7 @@ class OracleFrontendApi(FrontendApiInterface):
                 self._renew_connection,
             )
         if self._registry is not None and hasattr(self._registry, "adm_session"):
-            with self._registry.adm_session() as driver:
+            with self._registry.adm_session(action=self._trace_action or "OracleFrontendApi") as driver:
                 return fn(driver)
         return None
 
@@ -659,14 +676,13 @@ class OracleFrontendApi(FrontendApiInterface):
         app_user = self._upper_or_empty(self._connection_options.ora_app_user)
         if self._existing_connection:
             self._db_conn = self._existing_connection
-            self._db_conn.module = FRONTEND_TRACE_MODULE
-            self._db_conn.action = self._trace_action
+            self._set_connection_trace(self._db_conn, action=self._trace_action, module=FRONTEND_TRACE_MODULE)
         elif override and override not in (adm_user, app_user):
             self._db_conn = self._registry.connect_proxy(self._conn_user_override, action=self._trace_action)
         else:
             self._lease_role = "app" if override and override == app_user else "adm"
             self._db_conn = self._registry.lease(self._lease_role, action=self._trace_action)
-        self._db_conn.outputtypehandler = self._connection_output_type_handler
+        self._set_connection_output_type_handler(self._db_conn, self._connection_output_type_handler)
         self._last_used = time.monotonic()
 
     def _create_table_sql_text(
@@ -716,7 +732,7 @@ class OracleFrontendApi(FrontendApiInterface):
         if connection is not None:
             try:
                 if lease_role is not None and self._registry is not None:
-                    connection.outputtypehandler = None
+                    self._set_connection_output_type_handler(connection, None)
                     self._registry.release(lease_role, connection)
                 else:
                     connection.close()
@@ -739,41 +755,42 @@ class OracleFrontendApi(FrontendApiInterface):
         assert sql
         assert isinstance(sql, (str, list))
 
+        if trace_action and self._db_conn:
+            self._set_connection_trace(self._db_conn, action=self.v_session_safe_action(trace_action))
         self._open_cursor()
-        if trace_action and self._db_conn:
-            self._db_conn.action = self.v_session_safe_action(trace_action)
-        run_opts = self._execute_session_options(query_options, log_level=log_level)
-        run_sqls = []
-        sqls = [sql] if isinstance(sql, str) else sql
-        for run_sql in sqls:
-            self._log_or_not("%s SQL: %s" % (self._sql_engine_name, run_sql), log_level=log_level)
-            run_sqls.append(run_sql)
-            if not self._dry_run:
-                if self._db_curs is not None:
-                    if query_params:
-                        self._log_or_not("Bind values:", log_level=log_level)
-                        self._log_or_not(
-                            "\n".join(
-                                "%s = %s" % (k, v) for k, v in self._to_native_query_params(query_params).items()
-                            ),
-                            log_level=log_level,
-                        )
-                        self._db_curs.execute(run_sql, self._to_native_query_params(query_params))
+        try:
+            run_opts = self._execute_session_options(query_options, log_level=log_level)
+            run_sqls = []
+            sqls = [sql] if isinstance(sql, str) else sql
+            for run_sql in sqls:
+                self._log_or_not("%s SQL: %s" % (self._sql_engine_name, run_sql), log_level=log_level)
+                run_sqls.append(run_sql)
+                if not self._dry_run:
+                    if self._db_curs is not None:
+                        if query_params:
+                            native_params = self._to_native_query_params(query_params)
+                            self._log_or_not("Bind values:", log_level=log_level)
+                            self._log_or_not(
+                                "\n".join("%s = %s" % (k, v) for k, v in native_params.items()),
+                                log_level=log_level,
+                            )
+                            self._db_curs.execute(run_sql, native_params)
+                        else:
+                            self._db_curs.execute(run_sql)
                     else:
-                        self._db_curs.execute(run_sql)
-                else:
-                    params = self._to_native_query_params(query_params) if query_params else None
+                        params = self._to_native_query_params(query_params) if query_params else None
 
-                    def _exec_ddl_stmt(driver: Any) -> Any:
-                        return driver.execute(run_sql, params)
+                        def _exec_ddl_stmt(driver: Any, stmt: str = run_sql, stmt_params: Any = params) -> Any:
+                            return driver.execute(stmt, stmt_params)
 
-                    self._with_driver(_exec_ddl_stmt)
-        self._close_cursor()
-        if not self._dry_run:
-            self._invalidate_cache_for_ddl(run_sqls)
-        if trace_action and self._db_conn:
-            self._db_conn.action = self._trace_action
-        return run_opts + run_sqls
+                        self._with_driver(_exec_ddl_stmt)
+            if not self._dry_run:
+                self._invalidate_cache_for_ddl(run_sqls)
+            return run_opts + run_sqls
+        finally:
+            self._close_cursor()
+            if trace_action and self._db_conn:
+                self._set_connection_trace(self._db_conn, action=self._trace_action)
 
     def _execute_plsql_function(
         self,
@@ -785,7 +802,7 @@ class OracleFrontendApi(FrontendApiInterface):
         not_when_dry_running=False,
         commit=False,
     ):
-        """Wrapper over oracledb callfunc to additionally get and close a cursor"""
+        """Execute an Oracle PL/SQL function or procedure across both TTC ``out_binds`` and ``oracledb``."""
         logger.debug("Calling SQL function %s" % sql_fn)
         self._open_cursor()
         try:
@@ -797,6 +814,15 @@ class OracleFrontendApi(FrontendApiInterface):
                 return None
 
             assert self._db_curs is not None
+            required_method = "callfunc" if return_type else "callproc"
+            if self._is_ttc_cursor(self._db_conn, self._db_curs, required_oracledb_method=required_method):
+                return self._execute_plsql_function_ttc(
+                    sql_fn,
+                    return_type=return_type,
+                    return_type_name=return_type_name,
+                    arg_list=arg_list,
+                )
+
             if return_type:
                 if return_type == cxo.DB_TYPE_OBJECT and return_type_name:
                     assert self._db_conn is not None
@@ -815,6 +841,61 @@ class OracleFrontendApi(FrontendApiInterface):
             self._close_cursor()
             if commit and self._db_conn:
                 self._db_conn.commit()
+
+    def _execute_plsql_function_ttc(
+        self,
+        sql_fn: str,
+        *,
+        return_type: Any = None,
+        return_type_name: str | None = None,
+        arg_list: list[Any] | None = None,
+    ) -> Any:
+        """Execute a PL/SQL function or procedure via an anonymous block with ``vertebra._oracle`` ``out_binds``."""
+        assert self._db_curs is not None
+        binds: dict[str, Any] = {}
+        out_binds: dict[str, str] = {}
+        out_var_args: list[tuple[str, Any]] = []
+        arg_placeholders: list[str] = []
+        for idx, arg in enumerate(arg_list or []):
+            bind_name = f"arg_{idx}"
+            arg_placeholders.append(f":{bind_name}")
+            if isinstance(arg, OracleOutBindVar):
+                out_binds[bind_name] = self._ttc_out_bind_type(arg.type_code)
+                out_var_args.append((bind_name, arg))
+            else:
+                binds[bind_name] = arg
+
+        args_clause = f"({', '.join(arg_placeholders)})" if arg_placeholders else ""
+        if return_type is not None:
+            if return_type == cxo.DB_TYPE_OBJECT or return_type_name:
+                raise FrontendApiException(
+                    f"Oracle object return type ({return_type_name or return_type}) is not supported on TTC connections"
+                )
+            out_binds["ret_val"] = self._ttc_out_bind_type(return_type)
+            plsql = f"BEGIN :ret_val := {sql_fn}{args_clause}; END;"
+        else:
+            plsql = f"BEGIN {sql_fn}{args_clause}; END;"
+
+        if out_binds:
+            exec_result = self._db_curs.execute(plsql, binds, out_binds=out_binds)
+        else:
+            exec_result = self._db_curs.execute(plsql, binds)
+
+        out_payload = getattr(self._db_curs, "out_binds", None)
+        if out_payload is None:
+            out_payload = getattr(exec_result, "out_binds", None)
+
+        for offset, (bind_name, out_var) in enumerate(out_var_args):
+            out_val = self._extract_out_bind(out_payload, bind_name, position=offset)
+            out_var.setvalue(0, out_val)
+
+        if return_type is None:
+            return None
+
+        ret_val = self._extract_out_bind(out_payload, "ret_val", position=len(out_var_args))
+        if hasattr(ret_val, "read"):
+            return ret_val.read()
+        return self._cx_getvalue(ret_val)
 
     def _execute_query_fetch_x(
         self,
@@ -846,62 +927,75 @@ class OracleFrontendApi(FrontendApiInterface):
         assert sql
 
         if trace_action and self._db_conn:
-            self._db_conn.action = self.v_session_safe_action(trace_action)
+            self._set_connection_trace(self._db_conn, action=self.v_session_safe_action(trace_action))
 
-        profile_dict = {}
-        if profile and fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE):
-            profile_dict = self._instrumentation_snap()
-        t1 = datetime.now().replace(microsecond=0)
-
-        if (self._dry_run and not_when_dry_running) or self._db_conn is None:
-            log_query()
-            return None
-
-        self._open_cursor()
         try:
-            self._execute_session_options(query_options, log_level=log_level)
-            log_query()
-            assert self._db_curs is not None
-            if query_params:
-                self._db_curs.execute(sql, self._to_native_query_params(query_params))
-            else:
-                self._db_curs.execute(sql)
-            if as_dict:
-                columns = self._cursor_projection(self._db_curs)
-                self._db_curs.rowfactory = lambda *row_args: self._cursor_row_to_dict(columns, row_args)
-            if fetch_action == FETCH_ACTION_ALL:
-                rows = self._db_curs.fetchall()
-            elif fetch_action == FETCH_ACTION_ONE:
-                rows = self._db_curs.fetchone()
-            else:
-                rows = None
+            profile_dict = {}
+            if profile and fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE):
+                profile_dict = self._instrumentation_snap()
+            t1 = datetime.now().replace(microsecond=0)
 
-            if time_sql:
-                t2 = datetime.now().replace(microsecond=0)
-                self._log("Elapsed time: %s" % (t2 - t1), detail=VVERBOSE)
-        finally:
-            if fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE):
-                self._close_cursor()
+            if (self._dry_run and not_when_dry_running) or self._db_conn is None:
+                log_query()
+                return None
 
-        if profile and fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE):
+            self._open_cursor()
             try:
-                profile_dict = self._instrumentation_snap(profile_dict)
-                profile_list = sorted(iter(profile_dict.items()), key=lambda kv: kv[1])
-                profile_list = [("DB Statistic", "Seconds")] + profile_list
-                self._log(format_list_for_logging(profile_list), detail=VVERBOSE)
-            except Exception as exc:
-                self._log(
-                    "Exception formatting profile (non-fatal): %s" % str(exc),
-                    detail=VERBOSE,
+                self._execute_session_options(query_options, log_level=log_level)
+                log_query()
+                assert self._db_curs is not None
+                if query_params:
+                    self._db_curs.execute(sql, self._to_native_query_params(query_params))
+                else:
+                    self._db_curs.execute(sql)
+                columns = (
+                    self._cursor_projection(self._db_curs)
+                    if as_dict and fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE)
+                    else None
                 )
-                self._log(traceback.format_exc(), detail=VVERBOSE)
+                if fetch_action == FETCH_ACTION_ALL:
+                    fetched_rows = self._db_curs.fetchall()
+                    rows = (
+                        [self._cursor_row_to_dict(columns, row) for row in fetched_rows]
+                        if columns is not None
+                        else fetched_rows
+                    )
+                elif fetch_action == FETCH_ACTION_ONE:
+                    fetched_row = self._db_curs.fetchone()
+                    rows = (
+                        self._cursor_row_to_dict(columns, fetched_row)
+                        if columns is not None and fetched_row is not None
+                        else fetched_row
+                    )
+                else:
+                    rows = None
 
-        if trace_action and self._db_conn:
-            self._db_conn.action = self._trace_action
+                if time_sql:
+                    t2 = datetime.now().replace(microsecond=0)
+                    self._log("Elapsed time: %s" % (t2 - t1), detail=VVERBOSE)
+            finally:
+                if fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE):
+                    self._close_cursor()
 
-        if fetch_action == FETCH_ACTION_CURSOR:
-            return self._db_curs
-        return rows
+            if profile and fetch_action in (FETCH_ACTION_ALL, FETCH_ACTION_ONE):
+                try:
+                    profile_dict = self._instrumentation_snap(profile_dict)
+                    profile_list = sorted(iter(profile_dict.items()), key=lambda kv: kv[1])
+                    profile_list = [("DB Statistic", "Seconds")] + profile_list
+                    self._log(format_list_for_logging(profile_list), detail=VVERBOSE)
+                except Exception as exc:
+                    self._log(
+                        "Exception formatting profile (non-fatal): %s" % str(exc),
+                        detail=VERBOSE,
+                    )
+                    self._log(traceback.format_exc(), detail=VVERBOSE)
+
+            if fetch_action == FETCH_ACTION_CURSOR:
+                return self._db_curs
+            return rows
+        finally:
+            if trace_action and self._db_conn:
+                self._set_connection_trace(self._db_conn, action=self._trace_action)
 
     def _execute_session_options(self, query_options, log_level):
         return_list = []
@@ -925,31 +1019,34 @@ class OracleFrontendApi(FrontendApiInterface):
         query_params=None,
         batch_size=None,
     ):
+        """Execute batched DML statements across TTC and oracledb cursors without cursor.prepare()."""
         assert sql
         if trace_action and self._db_conn:
-            self._db_conn.action = self.v_session_safe_action(trace_action)
-        run_opts = self._execute_session_options(query_options, log_level=log_level)
-        self._log_or_not("%s SQL: %s" % (self._sql_engine_name, sql), log_level=log_level)
+            self._set_connection_trace(self._db_conn, action=self.v_session_safe_action(trace_action))
         self._open_cursor()
-        assert self._db_curs is not None
-        self._db_curs.prepare(sql)
-        native_params = [self._to_native_query_params(_) for _ in query_params]
-        batch_size = batch_size or len(query_params)
-        for i, param_batch in enumerate(
-            [
-                native_params[_ * batch_size : (_ + 1) * batch_size]
-                for _ in range(int(len(native_params) / batch_size) + 1)
-            ]
-        ):
-            if param_batch == []:
-                continue
-            self._log_or_not("Binds(%s): %s rows" % (i, len(param_batch)), log_level=log_level)
-            if not self._dry_run:
-                self._db_curs.executemany(None, param_batch)
-        self._close_cursor()
-        if trace_action and self._db_conn:
-            self._db_conn.action = self._trace_action
-        return run_opts + [sql]
+        try:
+            run_opts = self._execute_session_options(query_options, log_level=log_level)
+            self._log_or_not("%s SQL: %s" % (self._sql_engine_name, sql), log_level=log_level)
+            assert self._db_curs is not None
+            native_params = [self._to_native_query_params(_) for _ in (query_params or [])]
+            if native_params:
+                effective_batch_size = batch_size or len(native_params)
+                for i, param_batch in enumerate(
+                    [
+                        native_params[idx : idx + effective_batch_size]
+                        for idx in range(0, len(native_params), effective_batch_size)
+                    ]
+                ):
+                    if not param_batch:
+                        continue
+                    self._log_or_not("Binds(%s): %s rows" % (i, len(param_batch)), log_level=log_level)
+                    if not self._dry_run:
+                        self._db_curs.executemany(sql, param_batch)
+            return run_opts + [sql]
+        finally:
+            self._close_cursor()
+            if trace_action and self._db_conn:
+                self._set_connection_trace(self._db_conn, action=self._trace_action)
 
     def _fast_executemany_dml(
         self,
@@ -1019,12 +1116,19 @@ class OracleFrontendApi(FrontendApiInterface):
         self._open_cursor()
         try:
             assert self._db_curs is not None
-            ddl = self._db_curs.var(cxo.DB_TYPE_CLOB)
-            params["ddl"] = ddl
-            self._db_curs.execute(q, params)
-            ddl_val = ddl.getvalue()
+            if self._is_ttc_cursor(self._db_conn, self._db_curs, required_oracledb_method="var"):
+                exec_result = self._db_curs.execute(q, params, out_binds={"ddl": "CLOB"})
+                out_payload = getattr(self._db_curs, "out_binds", None)
+                if out_payload is None:
+                    out_payload = getattr(exec_result, "out_binds", None)
+                ddl_val = self._extract_out_bind(out_payload, "ddl", position=0)
+            else:
+                ddl = self._db_curs.var(cxo.DB_TYPE_CLOB)
+                params["ddl"] = ddl
+                self._db_curs.execute(q, params)
+                ddl_val = ddl.getvalue()
             if ddl_val:
-                ddl_str = ddl_val.read()
+                ddl_str = ddl_val.read() if hasattr(ddl_val, "read") else str(ddl_val)
                 if terminate_sql:
                     ddl_str += ";"
                 if as_list:
@@ -1147,3 +1251,91 @@ class OracleFrontendApi(FrontendApiInterface):
         for qp in query_params:
             param_dict[qp.param_name] = qp.param_value
         return param_dict
+
+    @staticmethod
+    def _is_ttc_connection(connection: Any) -> bool:
+        """Return True when ``connection`` is a native Vertebra TTC client."""
+        if connection is None:
+            return False
+        return (
+            isinstance(connection, SyncOracleClient)
+            or callable(getattr(type(connection), "set_session_attrs", None))
+            or "set_session_attrs" in getattr(connection, "__dict__", {})
+        )
+
+    @classmethod
+    def _is_ttc_cursor(cls, connection: Any, cursor: Any, *, required_oracledb_method: str) -> bool:
+        """Return True when PL/SQL OUT-bind execution should use TTC ``out_binds`` instead of oracledb methods."""
+        if cls._is_ttc_connection(connection) or isinstance(cursor, SyncOracleCursor):
+            return True
+        return not callable(getattr(cursor, required_oracledb_method, None))
+
+    @staticmethod
+    def _ttc_out_bind_type(return_type: Any) -> str:
+        """Map a Python type or ``oracledb.DB_TYPE_*`` sentinel to a ``vertebra._oracle`` ``out_binds`` type name."""
+        if isinstance(return_type, str):
+            return return_type.upper()
+        if return_type is str or return_type in (cxo.DB_TYPE_VARCHAR, cxo.DB_TYPE_CHAR, cxo.DB_TYPE_NVARCHAR):
+            return "VARCHAR2"
+        if return_type is int:
+            return "INTEGER"
+        if return_type is float or return_type == cxo.DB_TYPE_NUMBER:
+            return "NUMBER"
+        if return_type in (cxo.DB_TYPE_CLOB, cxo.DB_TYPE_NCLOB):
+            return "CLOB"
+        if return_type == cxo.DB_TYPE_BLOB:
+            return "BLOB"
+        if return_type == cxo.DB_TYPE_DATE:
+            return "DATE"
+        if return_type in (cxo.DB_TYPE_TIMESTAMP, cxo.DB_TYPE_TIMESTAMP_TZ, cxo.DB_TYPE_TIMESTAMP_LTZ):
+            return "TIMESTAMP"
+        if return_type == cxo.DB_TYPE_RAW:
+            return "RAW"
+        if return_type == cxo.DB_TYPE_BINARY_DOUBLE:
+            return "BINARY_DOUBLE"
+        if return_type == cxo.DB_TYPE_BINARY_FLOAT:
+            return "FLOAT"
+        return "VARCHAR2"
+
+    @staticmethod
+    def _extract_out_bind(out_payload: Any, bind_name: str, *, position: int = 0) -> Any:
+        """Extract a single OUT bind value by name or position from a ``vertebra._oracle`` ``out_binds`` payload."""
+        if isinstance(out_payload, Mapping):
+            for candidate_key in (
+                bind_name,
+                bind_name.lower(),
+                bind_name.upper(),
+                f":{bind_name}",
+                f":{bind_name.lower()}",
+                f":{bind_name.upper()}",
+            ):
+                if candidate_key in out_payload:
+                    return out_payload[candidate_key]
+            return None
+        if (
+            isinstance(out_payload, Sequence)
+            and not isinstance(out_payload, (str, bytes, bytearray))
+            and position < len(out_payload)
+        ):
+            return out_payload[position]
+        return None
+
+    @staticmethod
+    def _set_connection_trace(connection: Any, *, action: Any, module: str | None = None) -> None:
+        """Apply ``action`` and optional ``module`` via TTC ``set_session_attrs`` or ``oracledb`` attributes."""
+        if callable(getattr(type(connection), "set_session_attrs", None)):
+            attrs: dict[str, Any] = {"action": str(action) if action is not None else None}
+            if module is not None:
+                attrs["module"] = module
+            connection.set_session_attrs(**attrs)
+            return
+        if module is not None:
+            connection.module = module
+        connection.action = action
+
+    @staticmethod
+    def _set_connection_output_type_handler(connection: Any, handler: Any) -> None:
+        """Attach an ``oracledb`` output type handler when the connection supports ``outputtypehandler``."""
+        if callable(getattr(type(connection), "set_session_attrs", None)):
+            return
+        connection.outputtypehandler = handler

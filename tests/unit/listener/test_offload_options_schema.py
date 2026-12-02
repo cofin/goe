@@ -1,15 +1,29 @@
 # SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for Listener OffloadOptions, ListenerConfig, and ColumnDetail schema alignment."""
+"""Unit tests for Listener OffloadOptions, PresentTableRequest, ListenerConfig, and ColumnDetail schemas."""
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import inspect
+import sys
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 from unittest.mock import MagicMock, patch
 
-from litestar.di import Provide
-from litestar.testing import TestClient
+import pytest
+from vertebra import HTTPException, ProblemDetailsPlugin, Provider, Vertebra
+from vertebra._vertebra import Request, Response
+from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._exception_policy import (
+    ExceptionDispatchContext,
+    apply_before_send_async,
+    handle_exception_async,
+)
+from vertebra.server._routing import RouterTable
 
 from goe.config.options import (
     EXPECTED_OFFLOAD_ARGS,
@@ -17,9 +31,88 @@ from goe.config.options import (
     LISTENER_OFFLOAD_RENAME_ALIASES,
     OffloadOperationOptions,
 )
-from goe.listener.app import create_app
-from goe.listener.schemas import ColumnDetail, ListenerConfig, OffloadOptions
+from goe.listener.exceptions import generic_exception_handler, http_exception_handler
+from goe.listener.schemas import (
+    CacheInvalidationRequest,
+    CacheInvalidationResponse,
+    ColumnDetail,
+    ListenerConfig,
+    OffloadOptions,
+    PresentTableRequest,
+)
+from goe.serializers import decode_json, encode_json_bytes
 from tests.unit.listener.conftest import make_fake_oracle_job_store
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_CONTROLLERS_DIR = _REPO_ROOT / "src" / "goe" / "listener" / "controllers"
+
+
+class _OrchestrationLoader:
+    """Load OrchestrationController cleanly without litestar dependencies."""
+
+    @staticmethod
+    def load() -> type[Any]:
+        """Import OrchestrationController, isolating unmigrated mcp.py when needed."""
+        try:
+            mod = importlib.import_module("goe.listener.controllers.orchestration")
+            return mod.OrchestrationController
+        except ModuleNotFoundError:
+            placeholder_names = (
+                "goe.listener.mcp",
+                "goe.listener.services",
+                "goe.listener.services.system",
+                "goe.listener.services.operations",
+            )
+            saved_modules: dict[str, ModuleType | None] = {name: sys.modules.get(name) for name in placeholder_names}
+            try:
+                mcp_stub = ModuleType("goe.listener.mcp")
+                mcp_stub.READ_ONLY_TOOL_ANNOTATIONS = {"readOnlyHint": True}  # type: ignore[attr-defined]
+                mcp_stub.DESTRUCTIVE_TOOL_ANNOTATIONS = {"destructiveHint": True}  # type: ignore[attr-defined]
+                mcp_stub.IDEMPOTENT_MUTATION_ANNOTATIONS = {"idempotentHint": True}  # type: ignore[attr-defined]
+
+                class _GateStub:
+                    pass
+
+                mcp_stub.ConfirmationGate = _GateStub  # type: ignore[attr-defined]
+                sys.modules["goe.listener.mcp"] = mcp_stub
+
+                services_pkg = ModuleType("goe.listener.services")
+                services_pkg.__path__ = []
+                sys.modules["goe.listener.services"] = services_pkg
+
+                sys_mod = ModuleType("goe.listener.services.system")
+
+                class _SysStub:
+                    pass
+
+                sys_mod.SystemService = _SysStub  # type: ignore[attr-defined]
+                sys.modules["goe.listener.services.system"] = sys_mod
+
+                ops_mod = ModuleType("goe.listener.services.operations")
+
+                class _OpsStub:
+                    pass
+
+                ops_mod.ListenerOperationsService = _OpsStub  # type: ignore[attr-defined]
+                sys.modules["goe.listener.services.operations"] = ops_mod
+
+                spec = importlib.util.spec_from_file_location(
+                    "_test_schema_orchestration_controller",
+                    _CONTROLLERS_DIR / "orchestration.py",
+                )
+                assert spec is not None and spec.loader is not None
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module.OrchestrationController
+            finally:
+                for name, original in saved_modules.items():
+                    if original is None:
+                        sys.modules.pop(name, None)
+                    else:
+                        sys.modules[name] = original
+
+
+OrchestrationController = _OrchestrationLoader.load()
 
 
 def test_offload_options_canonical_keys_and_older_than_days_normalization() -> None:
@@ -83,30 +176,39 @@ def test_offload_options_subpartitions_normalization() -> None:
     assert params["offload_by_subpartition"] is True
 
 
+@pytest.mark.anyio
 @patch("goe.listener.utils.orchestrate.check_for_running_command")
-def test_orchestration_post_offload_passes_only_expected_offload_args(
-    mock_check: MagicMock,
-    tmp_path: Path,
-) -> None:
+async def test_orchestration_post_offload_passes_only_expected_offload_args(mock_check: MagicMock) -> None:
     """Verify POST /api/orchestration/offload/ passes only EXPECTED_OFFLOAD_ARGS keys to JobStore.enqueue."""
     store = make_fake_oracle_job_store()
-    app = create_app(
-        dependencies={"job_store": Provide(lambda: store, sync_to_thread=False)},
-        enable_background_worker=False,
+    app = Vertebra(
+        plugins=[ProblemDetailsPlugin()],
+        dependencies={
+            "job_store": Provider.value(store, key="job_store", scope="app"),
+            "confirmation_gate": Provider.value(MagicMock(), key="confirmation_gate", scope="app"),
+        },
+        exception_handlers={
+            HTTPException: http_exception_handler,
+            Exception: generic_exception_handler,
+        },
     )
-    with TestClient(app=app) as client:
-        response = client.post(
-            "/api/orchestration/offload/",
-            json={
-                "owner_table": "SH.SALES",
-                "target_table_name": "prod_sh.sales",
-                "partitions": ["P1", "P2"],
-                "reset_backend_table": True,
-                "execute": False,
-            },
-        )
-        assert response.status_code in (200, 201)
-        exec_id = response.json()["execution_id"]
+    app.register(OrchestrationController)
+
+    response = await _dispatch_post_json(
+        app,
+        "/api/orchestration/offload/",
+        {
+            "owner_table": "SH.SALES",
+            "target_table_name": "prod_sh.sales",
+            "partitions": ["P1", "P2"],
+            "reset_backend_table": True,
+            "execute": False,
+            "quiet": True,
+            "verbose": True,
+        },
+    )
+    assert response.status in (200, 201)
+    exec_id = decode_json(response.body)["execution_id"]
 
     job = store.get_job_by_execution_id(exec_id)
     assert job is not None
@@ -117,6 +219,26 @@ def test_orchestration_post_offload_passes_only_expected_offload_args(
     assert passed_params["reset_backend_table"] is True
     assert "quiet" not in passed_params
     assert "verbose" not in passed_params
+
+
+def test_present_table_and_cache_invalidation_dto_contracts() -> None:
+    """Verify PresentTableRequest, CacheInvalidationRequest, and CacheInvalidationResponse FrozenBaseStruct DTOs."""
+    present_default = PresentTableRequest(owner_table="SH.SALES")
+    assert present_default.owner_table == "SH.SALES"
+    assert present_default.execute is True
+    assert present_default.confirmation_token is None
+
+    present_with_token = PresentTableRequest(owner_table="SH.SALES", execute=False, confirmation_token="tok-123")
+    assert present_with_token.execute is False
+    assert present_with_token.confirmation_token == "tok-123"
+
+    cache_req = CacheInvalidationRequest(prefix="tables:SH:SALES", confirmation_token="tok-456")
+    assert cache_req.prefix == "tables:SH:SALES"
+    assert cache_req.confirmation_token == "tok-456"
+
+    cache_resp = CacheInvalidationResponse(evicted=3, prefix="tables:SH:SALES")
+    assert cache_resp.evicted == 3
+    assert cache_resp.prefix == "tables:SH:SALES"
 
 
 def test_listener_config_and_column_detail_optional_fields() -> None:
@@ -161,3 +283,54 @@ def test_offload_options_to_operation_options_hydrates_canonical_defaults() -> N
     assert op_opts.reset_backend_table is False
     assert op_opts.reuse_backend_table is False
     assert op_opts.force is False
+
+
+async def _dispatch_post_json(app: Vertebra, path: str, payload: dict[str, Any]) -> Response:
+    """Dispatch a POST JSON request against a native Vertebra app without litestar test clients."""
+    normalized_path = path.rstrip("/") or "/"
+    table = RouterTable()
+    route_by_key: dict[tuple[str, str], Any] = {}
+    for route in app.routes:
+        table.add_route(route.method, route.path, route.handler)
+        route_by_key[(route.method.upper(), route.path)] = route
+
+    match = table.match_with_params("POST", normalized_path)
+    assert match is not None
+    extracted, path_params = match
+    matched_route = route_by_key[(extracted.method, extracted.path_template)]
+
+    req = Request.from_parts(
+        "POST",
+        path,
+        body=encode_json_bytes(payload),
+        headers=[("content-type", "application/json")],
+        path_params={k: str(v) for k, v in path_params.items()},
+    )
+    exc_ctx = ExceptionDispatchContext(
+        exception_handlers=app.exception_handlers,
+        after_exception=app.after_exception,
+        before_send=app.before_send,
+    )
+    spec = compile_handler_spec(
+        matched_route.handler,
+        route=matched_route,
+        di_registry=app.di_registry,
+        app_di_context=app.app_di_context,
+    )
+    try:
+        raw = spec.invoker(req)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        if isinstance(raw, Response):
+            response = raw
+        else:
+            response = Response(
+                status=matched_route.status_code,
+                body=encode_json_bytes(raw),
+                headers=[("content-type", "application/json")],
+                request_id=req.request_id,
+            )
+        return await apply_before_send_async(response, req, app.before_send)
+    except Exception as exc:
+        handled: Response = await handle_exception_async(exc, req, exc_ctx)
+        return handled

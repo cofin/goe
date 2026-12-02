@@ -104,20 +104,42 @@ def test_os_release_parses_pretty_name_key() -> None:
 
 
 def test_duckdb_transport_probe_checks_duckdb_and_extensions() -> None:
-    """The DuckDB transport probe checks duckdb availability and reports category='transport'."""
+    """The DuckDB transport probe verifies vertebra._duckdb with SELECT 1 and version detail."""
     settings = _sample_settings()
     runner = ConnectRunner(settings, max_workers=1)
 
-    with mock.patch("goe.connect.runner.module_available", return_value=True):
+    checked_modules: list[str] = []
+
+    def spy_module_available(name: str) -> bool:
+        checked_modules.append(name)
+        return True
+
+    with mock.patch("goe.connect.runner.module_available", side_effect=spy_module_available):
         report_ok = runner.run(categories=("transport",))
-    assert report_ok.results[0].category == "transport"
-    assert report_ok.results[0].status == "passed"
+    probe_ok = report_ok.results[0]
+    assert checked_modules == ["vertebra._duckdb"]
+    assert probe_ok.category == "transport"
+    assert probe_ok.status == "passed"
+    detail_map = {detail.label: detail.value for detail in probe_ok.details}
+    assert "version" in detail_map
+    assert detail_map["version"].startswith("2.")
 
     with mock.patch("goe.connect.runner.module_available", return_value=False):
         report_missing = runner.run(categories=("transport",))
-    assert report_missing.results[0].category == "transport"
-    assert report_missing.results[0].status == "failed"
-    assert "duckdb package is not installed" in (report_missing.results[0].message or "")
+    probe_missing = report_missing.results[0]
+    assert probe_missing.category == "transport"
+    assert probe_missing.status == "failed"
+    assert "vertebra._duckdb" in (probe_missing.message or "")
+
+    with (
+        mock.patch("goe.connect.runner.module_available", return_value=True),
+        mock.patch("goe.connect.runner.import_optional", return_value=None),
+    ):
+        report_unimportable = runner.run(categories=("transport",))
+    probe_unimportable = report_unimportable.results[0]
+    assert probe_unimportable.category == "transport"
+    assert probe_unimportable.status == "failed"
+    assert "vertebra._duckdb" in (probe_unimportable.message or "")
 
 
 def _sample_settings(**extra_env: str) -> GOESettings:

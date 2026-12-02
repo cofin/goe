@@ -751,7 +751,7 @@ class OracleSourceTable(OffloadSourceTableInterface):
         reg = getattr(self._db_api, "registry", None) or getattr(self._db_api, "_registry", None)
         if reg is None or not hasattr(reg, "adm_session"):
             return False
-        with reg.adm_session() as driver:
+        with reg.adm_session(action="arrow_sample_probe") as driver:
             return hasattr(driver, "select_to_arrow")
 
     def _sample_numeric_columns_via_arrow(
@@ -771,24 +771,25 @@ class OracleSourceTable(OffloadSourceTableInterface):
         sql = f'SELECT {hint} {col_list} FROM "{self.owner.upper()}"."{self.table_name.upper()}" {sample_clause}'
         reg = getattr(self._db_api, "registry", None) or getattr(self._db_api, "_registry", None)
         assert reg is not None
-        with reg.adm_session() as driver:
-            batches = driver.select_to_arrow(sql, return_format="batches", batch_size=10_000)
+        with reg.adm_session(action="arrow_sample") as driver:
+            result = driver.select_to_arrow(sql, return_format="batches", batch_size=10_000)
+            payload = result.data if hasattr(result, "data") else result
+            if payload is None:
+                raw_batches: list[Any] = []
+            elif isinstance(payload, dict):
+                raw_batches = [payload]
+            elif hasattr(payload, "to_batches"):
+                raw_batches = list(payload.to_batches())
+            else:
+                raw_batches = list(payload)
 
         results = []
         for col in columns_to_sample:
-            cname = col.name.upper()
             max_int = 0
             max_scale = 0
             seen = False
-            for batch in batches or []:
-                if isinstance(batch, dict):
-                    vals = batch.get(cname, [])
-                elif hasattr(batch, "to_pydict"):
-                    vals = batch.to_pydict().get(cname, [])
-                elif hasattr(batch, "column"):
-                    vals = batch.column(cname).to_pylist()
-                else:
-                    vals = []
+            for batch in raw_batches:
+                vals = self._extract_arrow_batch_values(batch, col.name)
                 for v in vals:
                     if v is None:
                         continue
@@ -813,6 +814,34 @@ class OracleSourceTable(OffloadSourceTableInterface):
             precision = max_int + max_scale
             results.append(self._sample_data_types_decimal_column(col, precision, max_scale))
         return results
+
+    @staticmethod
+    def _extract_arrow_batch_values(batch: Any, column_name: str) -> list[Any]:
+        """Extract values for ``column_name`` from an Arrow batch or dictionary case-insensitively."""
+        target_upper = column_name.upper()
+        target_lower = column_name.lower()
+        if isinstance(batch, dict):
+            if target_upper in batch:
+                return list(batch[target_upper])
+            if target_lower in batch:
+                return list(batch[target_lower])
+            folded = {str(key).upper(): val for key, val in batch.items()}
+            return list(folded.get(target_upper, ()))
+        if hasattr(batch, "schema") and hasattr(batch, "column"):
+            schema_names = getattr(batch.schema, "names", ())
+            for idx, field_name in enumerate(schema_names):
+                if str(field_name).upper() == target_upper:
+                    return list(batch.column(idx).to_pylist())
+            return []
+        if hasattr(batch, "to_pydict"):
+            pydict = batch.to_pydict()
+            if target_upper in pydict:
+                return list(pydict[target_upper])
+            if target_lower in pydict:
+                return list(pydict[target_lower])
+            folded = {str(key).upper(): val for key, val in pydict.items()}
+            return list(folded.get(target_upper, ()))
+        return []
 
     def _columns_getter(self):
         if self._is_view():

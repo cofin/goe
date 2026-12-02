@@ -1,28 +1,45 @@
 # SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for MSSQLFrontendApi on MssqlPythonConfig, named SQL, and FrontendCatalogCache."""
+"""Unit tests for MSSQLFrontendApi on Vertebra MSSQLSyncConfig, named SQL, Arrow sampling, and catalog caching."""
 
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import pyarrow as pa
+import pytest
 from sqlspec.loader import SQLFileLoader
+from vertebra.extensions.sqlspec.adapters.mssql import MSSQLSyncConfig
 
+from goe.offload.frontend_api import FRONTEND_TRACE_MODULE, QueryParameter
 from goe.offload.frontend_cache import FrontendCatalogCache
-from goe.offload.microsoft.mssql_frontend_api import MSSQLFrontendApi
+from goe.offload.microsoft import mssql_frontend_api
+from goe.offload.microsoft.mssql_frontend_api import (
+    MSSQLFrontendApi,
+    build_mssql_config,
+    setup_mssql_session,
+)
 from goe.offload.offload_constants import DBTYPE_MSSQL
 from goe.offload.schema.column_spec import ColumnDialect, ColumnSpec
+from goe.util import module_loader
+from goe.util.module_loader import MissingOptionalDependencyError
 
 
 class _FakeDriverSession:
-    """Fake MssqlPythonDriver session recording executed SQL and parameters."""
+    """Fake MSSQLSyncDriver session recording executed SQL, parameters, and Arrow reads."""
 
-    def __init__(self, responses: dict[str, list[tuple[Any, ...]]] | None = None) -> None:
+    def __init__(
+        self,
+        responses: dict[str, list[tuple[Any, ...]]] | None = None,
+        arrow_payload: Any = None,
+    ) -> None:
         self.executed: list[tuple[str, Any]] = []
+        self.arrow_calls: list[tuple[str, Any, dict[str, Any]]] = []
         self._responses = responses or {}
+        self._arrow_payload = arrow_payload
 
     def select_value_or_none(self, sql: str, *params: Any) -> Any:
         rows = self._dispatch(sql, params)
@@ -37,6 +54,11 @@ class _FakeDriverSession:
     def select(self, sql: str, *params: Any) -> list[Any]:
         return self._dispatch(sql, params)
 
+    def select_to_arrow(self, sql: str, *params: Any, **kwargs: Any) -> Any:
+        bind_params = params[0] if len(params) == 1 and isinstance(params[0], (tuple, list)) else params
+        self.arrow_calls.append((sql, bind_params, kwargs))
+        return SimpleNamespace(data=self._arrow_payload)
+
     def _dispatch(self, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]:
         bind_params = params[0] if len(params) == 1 and isinstance(params[0], (tuple, list)) else params
         self.executed.append((sql, bind_params))
@@ -47,7 +69,7 @@ class _FakeDriverSession:
 
 
 class _FakeMssqlConfig:
-    """Fake MssqlPythonConfig yielding a _FakeDriverSession from provide_session."""
+    """Fake MSSQLSyncConfig yielding a _FakeDriverSession from provide_session."""
 
     def __init__(self, session: _FakeDriverSession) -> None:
         self._session = session
@@ -57,15 +79,53 @@ class _FakeMssqlConfig:
         yield self._session
 
 
-def test_mssql_catalog_sql_loads_all_named_queries_without_quoted_placeholders() -> None:
-    sql_path = (
-        Path(__file__).resolve().parents[4] / "src" / "goe" / "offload" / "microsoft" / "sql" / "mssql_catalog.sql"
-    )
-    assert sql_path.is_file()
-    loader = SQLFileLoader()
-    loader.load_sql(sql_path)
+def test_build_mssql_config_returns_vertebra_mssql_sync_config() -> None:
+    cfg = build_mssql_config("sqlhost", "1433", "salesdb", "sa", "secret")
+    assert isinstance(cfg, MSSQLSyncConfig)
+    assert cfg.share_pool is False
+    assert cfg.connection_config["host"] == "sqlhost"
+    assert cfg.connection_config["port"] == 1433
+    assert cfg.connection_config["database"] == "salesdb"
+    assert cfg.connection_config["user"] == "sa"
+    assert cfg.connection_config["password"] == "secret"
+    assert cfg.connection_config["trust_server_certificate"] is True
+    assert cfg.connection_config["application_name"] == FRONTEND_TRACE_MODULE
+    assert cfg.driver_config.host == "sqlhost"
+    assert cfg.driver_config.port == 1433
+    assert cfg.driver_config.trust_server_certificate is True
+    assert cfg.driver_config.application_name == FRONTEND_TRACE_MODULE
 
-    expected_queries = (
+
+def test_setup_mssql_session_passes_application_name_and_creates_connection() -> None:
+    fake_conn = object()
+    fake_config = MagicMock()
+    fake_config.create_connection.return_value = fake_conn
+
+    with patch.object(mssql_frontend_api, "build_mssql_config", return_value=fake_config) as mock_build:
+        conn = setup_mssql_session("sqlhost", 1433, "salesdb", "sa", "secret", appname="GOE-Custom")
+
+    assert conn is fake_conn
+    mock_build.assert_called_once_with("sqlhost", 1433, "salesdb", "sa", "secret", appname="GOE-Custom")
+    fake_config.create_connection.assert_called_once_with()
+
+
+def test_build_mssql_config_raises_missing_optional_dependency_citing_sql_server_extra() -> None:
+    module_loader.ensure_module.cache_clear()
+    try:
+        with (
+            patch.object(module_loader.importlib, "import_module", side_effect=ImportError("No module named _mssql")),
+            pytest.raises(MissingOptionalDependencyError) as exc_info,
+        ):
+            build_mssql_config("sqlhost", 1433, "salesdb", "sa", "secret")
+        assert exc_info.value.extra == "sql_server"
+        assert "sql_server" in str(exc_info.value)
+    finally:
+        module_loader.ensure_module.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "query_name",
+    [
         "fetch_server_version",
         "check_schema_exists",
         "check_table_exists",
@@ -75,14 +135,22 @@ def test_mssql_catalog_sql_loads_all_named_queries_without_quoted_placeholders()
         "fetch_table_details",
         "fetch_table_size_bytes",
         "fetch_hash_bucket_candidate",
+    ],
+)
+def test_mssql_catalog_sql_loads_all_named_queries_without_quoted_placeholders(query_name: str) -> None:
+    sql_path = (
+        Path(__file__).resolve().parents[4] / "src" / "goe" / "offload" / "microsoft" / "sql" / "mssql_catalog.sql"
     )
-    for query_name in expected_queries:
-        assert loader.has_query(query_name)
-        sql_text = loader.get_query_text(query_name)
-        assert "'%s'" not in sql_text
-        assert "%s" not in sql_text
-        if query_name != "fetch_server_version":
-            assert "?" in sql_text
+    assert sql_path.is_file()
+    loader = SQLFileLoader()
+    loader.load_sql(sql_path)
+
+    assert loader.has_query(query_name)
+    sql_text = loader.get_query_text(query_name)
+    assert "'%s'" not in sql_text
+    assert "%s" not in sql_text
+    if query_name != "fetch_server_version":
+        assert "?" in sql_text
 
 
 def test_exists_queries_use_qmark_binds_without_quoted_percent_s() -> None:
@@ -175,6 +243,38 @@ def test_get_columns_and_table_size_use_named_catalog_sql_and_cache() -> None:
     assert len(session.executed) == first_query_count
 
 
+def test_select_to_arrow_executes_numeric_sampling_batches() -> None:
+    batch = pa.record_batch({"amount": [10.25, 999.50]})
+    session = _FakeDriverSession(arrow_payload=[batch])
+    options = SimpleNamespace(
+        rdbms_dsn="server=sqlhost;port=1433;database=salesdb",
+        rdbms_app_user="app_user",
+        rdbms_app_pass="secret",
+    )
+    api = MSSQLFrontendApi(
+        options,
+        DBTYPE_MSSQL,
+        MagicMock(),
+        do_not_connect=True,
+    )
+    api._mssql_config = _FakeMssqlConfig(session)
+
+    batches = api.select_to_arrow(
+        "SELECT amount FROM [sales].[orders] WHERE tenant_id = ?",
+        query_params=[QueryParameter("p1", 42)],
+        return_format="batches",
+        batch_size=5000,
+    )
+    assert batches == [batch]
+    assert session.arrow_calls == [
+        (
+            "SELECT amount FROM [sales].[orders] WHERE tenant_id = ?",
+            (42,),
+            {"return_format": "batches", "batch_size": 5000},
+        )
+    ]
+
+
 def test_format_query_parameter_returns_qmark() -> None:
     options = SimpleNamespace(
         rdbms_dsn="server=sqlhost;port=1433;database=salesdb",
@@ -188,3 +288,35 @@ def test_format_query_parameter_returns_qmark() -> None:
         do_not_connect=True,
     )
     assert api.format_query_parameter("p1") == "?"
+
+
+def test_existing_connection_fetch_honors_as_dict_and_empty_fetch_one_returns_none() -> None:
+    """Verify existing_connection query execution honors as_dict=True and returns None for empty FETCH_ACTION_ONE."""
+    cursor = MagicMock()
+    cursor.description = [("ID",), ("NAME",)]
+    cursor.fetchall.return_value = [(1, "alpha"), (2, "beta")]
+    cursor.fetchone.side_effect = [(1, "alpha"), None]
+    existing_conn = MagicMock()
+    existing_conn.cursor.return_value = cursor
+
+    options = SimpleNamespace(
+        rdbms_dsn="server=sqlhost;port=1433;database=salesdb",
+        rdbms_app_user="app_user",
+        rdbms_app_pass="secret",
+    )
+    api = MSSQLFrontendApi(
+        options,
+        DBTYPE_MSSQL,
+        MagicMock(),
+        existing_connection=existing_conn,
+    )
+
+    assert api.execute_query_fetch_all("SELECT id, name FROM sales.orders", as_dict=True) == [
+        {"id": 1, "name": "alpha"},
+        {"id": 2, "name": "beta"},
+    ]
+    assert api.execute_query_fetch_one("SELECT id, name FROM sales.orders WHERE id = 1", as_dict=True) == {
+        "id": 1,
+        "name": "alpha",
+    }
+    assert api.execute_query_fetch_one("SELECT id, name FROM sales.orders WHERE 1 = 0", as_dict=True) is None

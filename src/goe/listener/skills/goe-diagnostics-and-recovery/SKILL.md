@@ -14,10 +14,10 @@ description: Diagnostic and recovery procedures for failed, stalled, or lock-con
 ## Handling Table Lock Contention (`409 Conflict`)
 
 1. GOE serializes per-table mutations using `OrchestrationLockInterface`. If `execute_offload` or `apply_schema_sync` returns HTTP `409` (`OrchestrationLockTimeout`), another worker or session holds the lock for that table.
-2. Check `goe://jobs` for any `QUEUED` or `RUNNING` job targeting the same `owner_table`.
+2. Check `goe://jobs` for any `PENDING` or `RUNNING` job targeting the same `owner_table`.
 
 ## Cooperative Job Cancellation & Safe Retry
 
-1. To stop a queued or running job, invoke `cancel_offload_job` (`POST /api/orchestration/executions/{execution_id}/cancel/`).
-2. `QUEUED` jobs transition immediately to `CANCELLED`. `RUNNING` jobs set `CANCEL_REQUESTED = 1` on `GOE_LISTENER_JOBS` and cooperatively abort at the next step boundary, unwinding `orchestration_lock_for_table` before marking the job `CANCELLED`.
+1. To stop a pending or running job, invoke `cancel_offload_job` (`POST /api/orchestration/executions/{execution_id}/cancel/`).
+2. `PENDING` jobs transition immediately to `CANCELLED`. `RUNNING` jobs set `CANCEL_REQUESTED = 1` on `GOE_QUEUE_JOBS` and cooperatively abort at the next step boundary, unwinding `orchestration_lock_for_table` and releasing `GOE_QUEUE_UNIQUE_KEYS` before marking the job `CANCELLED`.
 3. Once `goe://jobs/{execution_id}` reports `status: "CANCELLED"`, re-run `preview_offload_plan` to obtain a fresh `confirmation_token` before retrying `execute_offload`.

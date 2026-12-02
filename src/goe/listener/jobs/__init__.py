@@ -14,21 +14,39 @@ from goe.listener.jobs.models import (
 )
 from goe.listener.jobs.store import (
     DuplicateActiveTableJobError,
+    GOEAsyncOracleQueueStore,
+    GOEOracleQueueStore,
+    GOEQueueBackend,
     JobStoreProtocol,
-    OracleJobStore,
+    LeaseRenewalResult,
+    create_async_job_store,
     create_job_store,
 )
-from goe.listener.jobs.worker import DurableJobWorker
+from goe.listener.jobs.worker import (
+    DurableJobWorker,
+    GOECommandQueueBackend,
+    GOEWorkerRunner,
+    build_queue_plugin,
+    build_worker_runner,
+)
 
 __all__ = (
     "DuplicateActiveTableJobError",
     "DurableJobWorker",
+    "GOEAsyncOracleQueueStore",
+    "GOECommandQueueBackend",
+    "GOEOracleQueueStore",
+    "GOEQueueBackend",
+    "GOEWorkerRunner",
     "JobCancelledError",
     "JobRecord",
     "JobState",
     "JobStoreProtocol",
+    "LeaseRenewalResult",
     "NodeHeartbeat",
-    "OracleJobStore",
+    "build_queue_plugin",
+    "build_worker_runner",
+    "create_async_job_store",
     "create_job_store",
     "normalize_table_key",
 )

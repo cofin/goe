@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for MSSQLSourceTable, ColumnSpec, OffloadTransportMSSQLApi, and mssql-python extras."""
+"""Unit tests for MSSQLSourceTable, ColumnSpec, OffloadTransportMSSQLApi, and Vertebra MSSQL extras."""
 
 import tomllib
 from pathlib import Path
@@ -179,13 +179,35 @@ def test_offload_transport_mssql_api_removes_sqoop_methods() -> None:
     assert api.jdbc_url() == '"jdbc:sqlserver://sqlhost:1433;databaseName=salesdb"'
 
 
-def test_pyproject_declares_mssql_python_and_not_pymssql() -> None:
+def test_pyproject_declares_vertebra_mssql_and_uv_build() -> None:
     pyproject_path = Path(__file__).resolve().parents[4] / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    opt_deps = data["project"]["optional-dependencies"]
+    assert data["build-system"]["build-backend"] == "uv_build"
+    assert data["tool"]["uv"]["build-backend"]["module-name"] == "goe"
+    assert "hatch" not in data["tool"]
 
-    assert "mssql-python" in opt_deps["sql_server"]
-    assert "mssql-python" in opt_deps["mssql"]
-    assert "mssql-python" in opt_deps["all"]
-    for group_deps in opt_deps.values():
-        assert "pymssql" not in group_deps
+    core_deps = data["project"]["dependencies"]
+    opt_deps = data["project"]["optional-dependencies"]
+    assert "vertebra-core[oracle,bigquery,duckdb,storage,uvloop]>=0.8.0" in core_deps
+    assert "certifi>=2024.8.30" in core_deps
+    assert "sqlspec[performance,oracledb]>=0.74.2" in core_deps
+    assert "vertebra-core[mssql]>=0.8.0" in opt_deps["sql_server"]
+    assert "vertebra-core[mssql]>=0.8.0" in opt_deps["mssql"]
+    assert "vertebra-core[mssql]>=0.8.0" in opt_deps["synapse"]
+
+    retired_prefixes = (
+        "litestar",
+        "httpx2",
+        "httptools",
+        "boto3",
+        "azure-storage-blob",
+        "google-cloud-storage",
+        "mssql-python",
+        "pymssql",
+        "pyodbc",
+        "duckdb",
+    )
+    all_entries = [*core_deps, *(dep for group_deps in opt_deps.values() for dep in group_deps)]
+    for entry in all_entries:
+        pkg_name = entry.split("[", 1)[0].split(">", 1)[0].split("=", 1)[0].split("<", 1)[0].strip()
+        assert not pkg_name.startswith(retired_prefixes), f"Unexpected retired dependency: {entry}"

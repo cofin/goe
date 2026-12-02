@@ -3,6 +3,7 @@
 
 """Opt-in DuckDB 2.0 offload transport: Oracle batches streamed to cloud Parquet via shared DuckDBEngine."""
 
+import re
 import shutil
 import tempfile
 import uuid
@@ -11,10 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import duckdb
-from google.auth.transport.requests import Request
+from vertebra.storage import SyncGcsBearerSecretProvider
 
-from goe.config.gcp_credentials import resolve_gcp_credentials
+from goe.config.gcp_credentials import build_gcp_token_cache
 from goe.observability.transport import submit_with_context, traced_transport_batch
 from goe.offload.offload_messages import VERBOSE, VVERBOSE
 from goe.offload.offload_transport_rdbms_api import (
@@ -25,6 +25,7 @@ from goe.offload.offload_transport_rdbms_api import (
 from goe.offload.transport.constants import TRANSPORT_CXT_BYTES, TRANSPORT_CXT_ROWS
 from goe.offload.transport.duckdb.engine import (
     CloudStorageSecretSpec,
+    DuckDBClientError,
     DuckDBEngine,
     DuckDBSessionConfig,
     build_cast_projection,
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
     from goe.offload.offload_source_table import OffloadSourceTableInterface
     from goe.orchestration.models import OffloadSourcePartitions
 
-DUCKDB_MIN_ORACLE_CONNECTION_LIMIT = 8
+_COPY_TARGET_URI_RE = re.compile(r"\)\s+TO\s+'((?:''|[^'])*)'\s*\(", re.IGNORECASE)
 
 
 class OffloadTransportDuckDB(OffloadTransport):
@@ -216,59 +217,94 @@ class OffloadTransportDuckDB(OffloadTransport):
             queries.append(sql)
         return queries
 
-    def _gcs_access_token(self) -> tuple[str, str | None]:
-        """Return a freshly minted OAuth2 access token and project from GOE's central GCP credential resolver."""
-        bundle = resolve_gcp_credentials(self._offload_options, scopes=[DUCKDB_GCS_SCOPE])
-        bundle.credentials.refresh(Request())
-        return str(bundle.credentials.token or ""), bundle.project
+    def _uses_gcs_staging(self) -> bool:
+        """Return True when the staging location or configured filesystem scheme targets GCS."""
+        staging_location = str(getattr(self, "_staging_table_location", "") or "").strip().lower()
+        if "://" in staging_location:
+            return staging_location.startswith("gs://")
+        options = getattr(self, "_offload_options", None)
+        scheme = str(getattr(options, "offload_fs_scheme", "gs") or "gs").strip().lower()
+        return scheme == "gs"
 
-    def _open_shared_engine(self, run_dir: Path, access_token: str) -> DuckDBEngine:
+    def _gcs_secret_provider(self) -> SyncGcsBearerSecretProvider:
+        """Return a synchronous DuckDB GCS secret provider backed by GOE's shared GCP token cache."""
+        options = getattr(self, "_offload_options", None)
+        token_cache = build_gcp_token_cache(options, scopes=[DUCKDB_GCS_SCOPE])
+        return SyncGcsBearerSecretProvider(token_cache)
+
+    def _open_shared_engine(
+        self,
+        run_dir: Path,
+        secret_provider: SyncGcsBearerSecretProvider | None = None,
+    ) -> DuckDBEngine:
         """Open a single shared DuckDBEngine for the run, attach Oracle, and clear the metadata cache."""
         session_cfg = self._default_session_config(temp_directory=str(run_dir))
         engine = DuckDBEngine(session_cfg)
-        cloud_secret = CloudStorageSecretSpec(scheme="gs", bearer_token=access_token) if access_token else None
+        cloud_secret: CloudStorageSecretSpec | None = (
+            CloudStorageSecretSpec(
+                scheme="gs",
+                secret_provider=secret_provider,
+            )
+            if secret_provider is not None
+            else None
+        )
         try:
-            conn = engine.open(load_oracle=True, cloud_secret=cloud_secret)
+            client = engine.open(load_oracle=True, cloud_secret=cloud_secret)
             options = getattr(self, "_offload_options", None)
             dsn = str(getattr(self, "_offload_transport_dsn", "") or "")
             OracleExtensionTransport(engine).prepare_session(
-                conn,
+                client,
                 user=getattr(options, "rdbms_app_user", None),
                 password=getattr(options, "rdbms_app_pass", None),
                 dsn=dsn,
                 wallet_path=getattr(options, "oracle_wallet_location", None),
             )
             return engine
-        except duckdb.Error as exc:
+        except DuckDBClientError as exc:
             engine.close()
             raise OffloadTransportException(f"DuckDB transport initialization failed: {exc}") from exc
+        except BaseException:
+            engine.close()
+            raise
 
-    def _run_batch(self, batch: int, copy_sql: str, access_token: str, project_id: str | None, run_dir: Path) -> int:
+    def _run_batch(self, batch: int, copy_sql: str) -> int:
         """Execute one batch COPY statement over a worker cursor from the shared DuckDBEngine."""
-        del access_token, project_id, run_dir
         engine = getattr(self, "_shared_engine", None)
         if engine is None:
             raise OffloadTransportException(f"DuckDB transport batch {batch} failed: shared DuckDBEngine is not open")
         try:
             with engine.cursor() as cursor:
                 row = cursor.execute(copy_sql).fetchone()
-                return int(row[0]) if row and row[0] is not None else 0
-        except duckdb.Error as exc:
+                if row and isinstance(row[0], (int, float)) and not isinstance(row[0], bool):
+                    return int(row[0])
+                rowcount = getattr(cursor, "rowcount", None)
+                if isinstance(rowcount, int) and rowcount > 0:
+                    return rowcount
+                target_uri = self._extract_copy_target_uri(copy_sql)
+                if target_uri is not None:
+                    return DuckDBParquetWriter.read_footer_row_count(cursor, target_uri)
+                return 0
+        except DuckDBClientError as exc:
             raise OffloadTransportException(f"DuckDB transport batch {batch} failed: {exc}") from exc
 
-    def _run_batch_traced(
-        self, batch: int, copy_sql: str, access_token: str, project_id: str | None, run_dir: Path
-    ) -> int:
+    @staticmethod
+    def _extract_copy_target_uri(copy_sql: str) -> str | None:
+        """Extract the unescaped destination URI literal from a DuckDB COPY ... TO statement."""
+        match = _COPY_TARGET_URI_RE.search(copy_sql)
+        if match is None:
+            return None
+        return match.group(1).replace("''", "'")
+
+    def _run_batch_traced(self, batch: int, copy_sql: str) -> int:
         """Run ``_run_batch`` inside a ``goe.transport.duckdb.batch`` span and record the rows written."""
         with traced_transport_batch(self.get_transport_method(), batch) as batch_op:
-            rows = self._run_batch(batch, copy_sql, access_token, project_id, run_dir)
+            rows = self._run_batch(batch, copy_sql)
             if batch_op.span.is_recording():
                 batch_op.span.set_attribute("goe.transport.batch.rows", rows)
             return rows
 
     def _run_batches(self, copy_sqls: list[str]) -> int:
         """Run all batches concurrently over a single shared DuckDBEngine and clean up the spill directory."""
-        access_token, project_id = self._gcs_access_token()
         temp_root = getattr(self, "_duckdb_temp_root", None) or tempfile.gettempdir()
         Path(temp_root).mkdir(parents=True, exist_ok=True)
         run_dir = Path(tempfile.mkdtemp(prefix="goe_duckdb_", dir=temp_root))
@@ -276,10 +312,11 @@ class OffloadTransportDuckDB(OffloadTransport):
         self._shared_engine = None
         try:
             if not custom_batch_fn:
-                self._shared_engine = self._open_shared_engine(run_dir, access_token)
+                secret_provider = self._gcs_secret_provider() if self._uses_gcs_staging() else None
+                self._shared_engine = self._open_shared_engine(run_dir, secret_provider)
             with ThreadPoolExecutor(max_workers=max(1, len(copy_sqls))) as executor:
                 futures = [
-                    submit_with_context(executor, self._run_batch_traced, batch, sql, access_token, project_id, run_dir)
+                    submit_with_context(executor, self._run_batch_traced, batch, sql)
                     for batch, sql in enumerate(copy_sqls)
                 ]
                 return sum(future.result() for future in futures)

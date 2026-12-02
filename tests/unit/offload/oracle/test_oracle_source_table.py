@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+from sqlspec.core import SQL, create_arrow_result
 
 from goe.offload.oracle.catalog import (
     OracleColumnMeta,
@@ -45,6 +47,7 @@ class _StubFrontendApi:
         self._snapshot = snapshot
         self._arrow_driver = arrow_driver
         self.snapshot_calls = 0
+        self.adm_actions: list[str] = []
 
     def get_session_context(self) -> OracleSessionContext:
         return OracleSessionContext(
@@ -100,10 +103,12 @@ class _StubFrontendApi:
     @property
     def registry(self) -> Any:
         driver = self._arrow_driver
+        actions = self.adm_actions
 
         class _Reg:
             @contextmanager
-            def adm_session(self) -> Any:
+            def adm_session(self, *, action: str = "adm") -> Any:
+                actions.append(action)
                 yield driver
 
         return _Reg()
@@ -141,10 +146,19 @@ def test_oracle_source_table_literal_parsers_handle_decimals_and_timestamps() ->
 
 
 def test_oracle_source_table_arrow_batch_sampling_for_unknown_number() -> None:
+    """Verify Arrow sampling unwraps ArrowResult, materializes one-shot iterators once, and folds column casing."""
+
     class _ArrowDriver:
-        def select_to_arrow(self, sql: str, params: Any = None, **kwargs: Any) -> list[Any]:
+        def select_to_arrow(self, sql: str, params: Any = None, **kwargs: Any) -> Any:
+            del params
             assert kwargs.get("return_format") == "batches"
-            return [{"AMOUNT": [Decimal("12.34"), Decimal("-9999.5"), None, Decimal("0")]}]
+            batch = pa.record_batch(
+                {
+                    "amount": [Decimal("12.34"), Decimal("-9999.5"), None, Decimal("0")],
+                    "tax": [Decimal("0.125"), Decimal("1.5"), None, Decimal("0")],
+                }
+            )
+            return create_arrow_result(SQL(sql), data=iter([batch]))
 
     snap = _sample_snapshot()
     api = _StubFrontendApi(snap, arrow_driver=_ArrowDriver())
@@ -157,8 +171,9 @@ def test_oracle_source_table_arrow_batch_sampling_for_unknown_number() -> None:
     )
 
     amount_col = ColumnSpec(ColumnDialect.ORACLE, "AMOUNT", ORACLE_TYPE_NUMBER, nullable="Y")
+    tax_col = ColumnSpec(ColumnDialect.ORACLE, "TAX", ORACLE_TYPE_NUMBER, nullable="Y")
     sampled = table.sample_rdbms_data_types(
-        [amount_col],
+        [amount_col, tax_col],
         data_sample_pct=10,
         data_sample_parallelism=2,
         backend_min_possible_date=datetime.date(1, 1, 1),
@@ -166,9 +181,15 @@ def test_oracle_source_table_arrow_batch_sampling_for_unknown_number() -> None:
         backend_max_decimal_scale=18,
         allow_decimal_scale_rounding=True,
     )
-    assert len(sampled) == 1
+    assert sampled is not None
+    assert len(sampled) == 2
+    assert sampled[0].name == "AMOUNT"
     assert sampled[0].data_precision == 6
     assert sampled[0].data_scale == 2
+    assert sampled[1].name == "TAX"
+    assert sampled[1].data_precision == 4
+    assert sampled[1].data_scale == 3
+    assert api.adm_actions == ["arrow_sample_probe", "arrow_sample"]
 
 
 def _sample_snapshot() -> OracleTableSnapshot:

@@ -4,11 +4,13 @@
 """Behavioral unit tests for OracleExtensionTransport pushdown and Arrow fallback routing."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
+from vertebra._duckdb import SyncDuckDBClient, SyncDuckDBCursor
 
 from goe.offload.schema.column_spec import (
     ORACLE_TYPE_BFILE,
@@ -31,11 +33,13 @@ from goe.offload.schema.column_spec import (
 )
 from goe.offload.transport.duckdb import (
     DuckDBEngine,
+    DuckDBParquetWriter,
     DuckDBSessionConfig,
     OracleExtensionTransport,
     OraclePushdownPlan,
+    ParquetWriteOptions,
+    build_cast_projection,
 )
-from goe.offload.transport.duckdb_transport import OffloadTransportDuckDB
 
 
 @pytest.mark.parametrize(
@@ -89,15 +93,15 @@ def test_oracle_extension_transport_clears_cache_and_verifies_scn_invariant() ->
     """prepare_session executes SELECT oracle_clear_cache() and build_oracle_query_relation_sql enforces SCN."""
     engine = DuckDBEngine(DuckDBSessionConfig(execution_key="push01"))
     transport = OracleExtensionTransport(engine)
-    conn = MagicMock()
+    client = MagicMock(spec=SyncDuckDBClient)
 
     transport.prepare_session(
-        conn,
+        client,
         user="goe_app",
         password="secret",
         dsn="dbhost:1521/FREEPDB1",
     )
-    executed = [c.args[0] for c in conn.execute.call_args_list]
+    executed = [c.args[0] for c in client.execute.call_args_list]
     assert "SELECT oracle_clear_cache();" in executed
 
     valid_plan = OraclePushdownPlan(
@@ -113,99 +117,67 @@ def test_oracle_extension_transport_clears_cache_and_verifies_scn_invariant() ->
         batch_queries=('SELECT "ID" FROM "SH"."SALES" WHERE goe_offload_batch = 0',),
         cast_projection='CAST("ID" AS BIGINT) AS "ID"',
         consistent_read=True,
-        snapshot_scn=9001,
+        snapshot_scn=100,
     )
-    with pytest.raises(ValueError, match="AS OF SCN 9001"):
+    client.execute.reset_mock()
+    with pytest.raises(ValueError, match="AS OF SCN 100"):
         transport.build_oracle_query_relation_sql(invalid_plan, 0)
+    client.execute.assert_not_called()
 
 
 def test_oracle_extension_transport_shares_single_duckdb_engine_across_parallel_batches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """OffloadTransportDuckDB opens a single DuckDBEngine, spawns worker cursors, and never mutates ORA_SDTZ."""
+    """Parallel batches share a single DuckDBEngine across worker cursors without mutating ORA_SDTZ."""
     monkeypatch.delenv("ORA_SDTZ", raising=False)
-    transport = object.__new__(OffloadTransportDuckDB)
-    transport._dry_run = False
-    transport._offload_transport_method = "DUCKDB"
-    transport._offload_transport_parallelism = 3
-    transport._offload_transport_consistent_read = True
-    transport._offload_transport_snapshot = 777888
-    transport._offload_transport_rdbms_session_parameters = {}
-    transport._offload_transport_dsn = "dbhost:1521/FREEPDB1"
-    transport._offload_options = MagicMock(
-        rdbms_app_user="goe_app",
-        rdbms_app_pass="pass",
-        oracle_wallet_location=None,
-    )
-    transport._compress_load_table = True
-    transport._staging_table_location = "gs://bucket/goe/sales_load/orders"
-    transport._staging_file = MagicMock()
     cols = [
-        ColumnSpec(ColumnDialect.PARQUET, "ID", PARQUET_TYPE_INT64),
-        ColumnSpec(ColumnDialect.PARQUET, "NAME", PARQUET_TYPE_STRING),
+        ColumnSpec(ColumnDialect.PARQUET, "ID", PARQUET_TYPE_INT64).with_simplified_staging_column_name(0),
+        ColumnSpec(ColumnDialect.PARQUET, "NAME", PARQUET_TYPE_STRING).with_simplified_staging_column_name(1),
     ]
-    cols = [col.with_simplified_staging_column_name(idx) for idx, col in enumerate(cols)]
-    transport._staging_file.get_staging_columns.return_value = cols
-    transport._rdbms_columns = [
-        SimpleNamespace(name="ID", data_type=ORACLE_TYPE_NUMBER, data_precision=10, data_scale=0),
-        SimpleNamespace(name="NAME", data_type=ORACLE_TYPE_VARCHAR2, data_precision=None, data_scale=None),
-    ]
-    transport._has_oci_library = True
-    transport._rdbms_table_name = "SALES"
-    transport._rdbms_table = MagicMock()
-    transport._rdbms_table.enclose_identifier.return_value = '"SALES"'
-    transport._rdbms_table.predicate_to_where_clause.return_value = None
-    transport._rdbms_offload_predicate = None
-    transport._rdbms_action = "Offload_SALES"
-    transport._rdbms_api = MagicMock()
-    transport._rdbms_api.generate_transport_action.return_value = "Offload_SALES"
-    transport._rdbms_api.get_rdbms_session_setup_hint.return_value = "/*+ NO_PARALLEL */"
-    transport._get_max_ts_scale = MagicMock(return_value=6)
-    transport._get_transport_split_type = MagicMock(return_value="MOD")
-    transport._build_offload_query_lists = MagicMock(return_value=(['"ID"', '"NAME"'], ["ID", "NAME"]))
-    transport._get_transport_row_source_query = MagicMock(
-        return_value='SELECT "ID", "NAME", MOD(ORA_HASH("ID"), 3) AS goe_offload_batch FROM "SH"."SALES" AS OF SCN 777888'
+    cast_projection = build_cast_projection(cols)
+    plan = OraclePushdownPlan(
+        batch_queries=tuple(
+            f'SELECT "ID", "NAME" FROM "SH"."SALES" AS OF SCN 777888 WHERE goe_offload_batch = {batch}'
+            for batch in range(3)
+        ),
+        cast_projection=cast_projection,
+        consistent_read=True,
+        snapshot_scn=777888,
     )
-    transport._check_and_log_transported_files = MagicMock(return_value=1024)
-    transport._target_table = MagicMock()
-    transport._messages = MagicMock()
-    transport._messages.offload_step.side_effect = lambda _step, fn, execute=True: fn()
-    transport._duckdb_temp_root = str(tmp_path / "duckdb")
-    transport._session_config = DuckDBSessionConfig(
-        execution_key="shared01",
-        parallelism=3,
-        temp_directory=transport._duckdb_temp_root,
+    engine = DuckDBEngine(
+        DuckDBSessionConfig(
+            execution_key="shared01",
+            parallelism=3,
+            temp_directory=str(tmp_path / "spill"),
+        )
     )
+    pushdown = OracleExtensionTransport(engine)
+    writer = DuckDBParquetWriter(ParquetWriteOptions(compression="SNAPPY", per_thread_output=False))
+    out_dir = tmp_path / "batches"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    opened_engines: list[MagicMock] = []
-    created_cursors: list[MagicMock] = []
+    engine.open()
+    try:
+        relation_sqls = [pushdown.build_oracle_query_relation_sql(plan, idx) for idx in range(3)]
+        assert all("AS OF SCN 777888" in sql for sql in relation_sqls)
 
-    def fake_open_shared_engine(run_dir: Path, access_token: str) -> MagicMock:
-        del run_dir, access_token
-        eng = MagicMock()
+        def run_batch(batch_idx: int) -> int:
+            with engine.cursor() as cur:
+                assert isinstance(cur, SyncDuckDBCursor)
+                manifest = writer.write_relation(
+                    cur,
+                    f'SELECT {cast_projection} FROM (SELECT i AS "ID", \'row_\' || i::VARCHAR AS "NAME" FROM range(50) t(i))',
+                    str(out_dir / f"part-{batch_idx:05d}.parquet"),
+                )
+                return manifest.total_rows
 
-        def cursor_ctx():
-            cur = MagicMock()
-            cur.execute.return_value.fetchone.return_value = (50,)
-            created_cursors.append(cur)
-            cm = MagicMock()
-            cm.__enter__.return_value = cur
-            cm.__exit__.return_value = False
-            return cm
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            totals = list(executor.map(run_batch, range(3)))
 
-        eng.cursor.side_effect = cursor_ctx
-        opened_engines.append(eng)
-        return eng
+        assert totals == [50, 50, 50]
+        assert sum(totals) == 150
+    finally:
+        engine.close()
 
-    bundle = MagicMock(project="my-project")
-    bundle.credentials.token = "token-xyz"
-    with (
-        patch.object(transport, "_open_shared_engine", side_effect=fake_open_shared_engine),
-        patch("goe.offload.transport.duckdb_transport.resolve_gcp_credentials", return_value=bundle),
-    ):
-        assert transport.transport() == 150
-
-    assert len(opened_engines) == 1
-    assert len(created_cursors) == 3
-    opened_engines[0].close.assert_called_once()
+    assert engine.client is None
     assert "ORA_SDTZ" not in os.environ

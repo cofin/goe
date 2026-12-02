@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 from msgspec import field
@@ -19,13 +19,14 @@ from goe.config.options import (
 from goe.listener.jobs.models import JobRecord
 from goe.orchestration.execution_id import ExecutionId
 from goe.persistence.models import OffloadMetadata
-from goe.sync.differ import SchemaDiff
 from goe.typing import FrozenBaseStruct
 
 if TYPE_CHECKING:
     from goe.orchestration.models import OffloadPlan
 
 __all__ = (
+    "CacheInvalidationRequest",
+    "CacheInvalidationResponse",
     "ColumnDetail",
     "ColumnDetails",
     "CommandExecution",
@@ -45,7 +46,7 @@ __all__ = (
     "OffloadableSchemas",
     "PartitionDetail",
     "PartitionDetails",
-    "SchemaDriftPreview",
+    "PresentTableRequest",
     "SchemaSyncExecutionResult",
     "SchemaSyncRequest",
     "SubPartitionSummary",
@@ -61,6 +62,28 @@ class HealthCheck(FrozenBaseStruct, frozen=True):
     """System health check schema."""
 
     status: str = "OK"
+
+
+class CacheInvalidationRequest(FrozenBaseStruct, frozen=True):
+    """Request payload for prefix-scoped or full ListenerCache invalidation."""
+
+    prefix: str | None = None
+    confirmation_token: str | None = None
+
+
+class CacheInvalidationResponse(FrozenBaseStruct, frozen=True):
+    """Response payload reporting evicted ListenerCache entries and normalized prefix."""
+
+    evicted: int
+    prefix: str | None = None
+
+
+class PresentTableRequest(FrozenBaseStruct, frozen=True):
+    """Request payload for enqueueing a GOE table presentation operation."""
+
+    owner_table: str
+    execute: bool = True
+    confirmation_token: str | None = None
 
 
 class ListenerConfig(FrozenBaseStruct, frozen=True):
@@ -715,12 +738,6 @@ class OffloadPlanPreview(FrozenBaseStruct, frozen=True):
         )
 
 
-class SchemaDriftPreview(SchemaDiff, frozen=True):
-    """Schema drift preview payload extending SchemaDiff with typed ConfirmationChallenge."""
-
-    confirmation_challenge: ConfirmationChallenge | None = None
-
-
 class SchemaSyncRequest(FrozenBaseStruct, frozen=True):
     """Request payload for previewing or applying schema synchronization."""
 
@@ -783,7 +800,7 @@ def _to_mapping(item: Any) -> Mapping[str, Any]:
     if isinstance(item, msgspec.Struct):
         return msgspec.structs.asdict(item)
     if hasattr(item, "to_dict") and callable(item.to_dict):
-        return item.to_dict()
+        return cast("Mapping[str, Any]", item.to_dict())
     return dict(item)
 
 

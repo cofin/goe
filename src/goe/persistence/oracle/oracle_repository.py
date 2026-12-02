@@ -1,15 +1,17 @@
 # SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Oracle repository service executing named SQL and OFFLOAD_REPO procedures over pooled SQLSpec sessions."""
+"""Oracle repository service executing named SQL and OFFLOAD_REPO PL/SQL blocks over pooled SQLSpec sessions."""
 
 import logging
-import sys
-import weakref
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
+from sqlspec.adapters.oracledb.core import coerce_large_parameters_sync
+from vertebra._oracle import SyncOracleClient
+from vertebra.db.adapters.oracle import SyncOracleDriver
 
 from goe.offload.frontend_cache import FrontendCatalogCache, get_frontend_catalog_cache
 from goe.offload.offload_constants import (
@@ -40,7 +42,7 @@ from goe.persistence.schemas import (
     SchemaTableRow,
     SubPartitionDetail,
 )
-from goe.persistence.statements import NamedStatements
+from goe.persistence.statements import NamedStatements, validate_oracle_identifier
 from goe.serializers import encode_json
 from goe.typing import FrozenBaseStruct
 
@@ -48,18 +50,12 @@ if TYPE_CHECKING:
     from goe.config.orchestration_config import OrchestrationConfig
 
 __all__ = (
-    "OFFLOAD_METADATA_ORA_TYPE_NAME",
-    "OFFLOAD_PARTITIONS_ORA_TYPE_NAME",
-    "OFFLOAD_PARTITION_ORA_TYPE_NAME",
     "ORACLE_REPO_SQL_PATH",
     "OracleRepositoryService",
 )
 
 logger = logging.getLogger(__name__)
 
-OFFLOAD_METADATA_ORA_TYPE_NAME: Final = "OFFLOAD_METADATA_OT"
-OFFLOAD_PARTITION_ORA_TYPE_NAME: Final = "OFFLOAD_PARTITION_OT"
-OFFLOAD_PARTITIONS_ORA_TYPE_NAME: Final = "OFFLOAD_PARTITION_NTT"
 ORACLE_REPO_SQL_PATH: Final = Path(__file__).resolve().parents[1] / "sql" / "oracle_repo.sql"
 
 
@@ -85,8 +81,6 @@ class OracleRepositoryService:
         self._registry = registry
         self._catalog_cache = catalog_cache or get_frontend_catalog_cache()
         self._repo_statements: NamedStatements | None = None
-        self._weak_udt_cache: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
-        self._id_udt_cache: dict[tuple[int, str], Any] = {}
 
     def close(self, force: bool = False) -> None:
         """No-op close hook kept for caller symmetry because sessions are returned per operation."""
@@ -122,7 +116,7 @@ class OracleRepositoryService:
         return [OffloadMetadata.from_repo_row(row) for row in rows]
 
     def set_offload_metadata(self, metadata: OffloadMetadata | dict[str, Any]) -> None:
-        """Persist ``metadata`` via ``offload_repo.save_offload_metadata`` using cached connection UDT descriptors."""
+        """Persist ``metadata`` via an anonymous PL/SQL ``offload_metadata_ot`` constructor block."""
         assert metadata
         model = OffloadMetadata.from_legacy_dict(metadata)
         frontend_owner = model.offloaded_owner.upper()
@@ -131,11 +125,44 @@ class OracleRepositoryService:
         if self._dry_run:
             return
 
+        repo_schema = self._quoted_repo_user
+        plsql = (
+            f"DECLARE\n"
+            f"    v_meta {repo_schema}.offload_metadata_ot;\n"
+            f"BEGIN\n"
+            f"    v_meta := {repo_schema}.offload_metadata_ot(\n"
+            f"        :FRONTEND_OBJECT_OWNER,\n"
+            f"        :FRONTEND_OBJECT_NAME,\n"
+            f"        :BACKEND_OBJECT_OWNER,\n"
+            f"        :BACKEND_OBJECT_NAME,\n"
+            f"        :OFFLOAD_TYPE,\n"
+            f"        :OFFLOAD_RANGE_TYPE,\n"
+            f"        :OFFLOAD_KEY,\n"
+            f"        :OFFLOAD_HIGH_VALUE,\n"
+            f"        :OFFLOAD_PREDICATE_TYPE,\n"
+            f"        :OFFLOAD_PREDICATE_VALUE,\n"
+            f"        :OFFLOAD_SNAPSHOT,\n"
+            f"        :OFFLOAD_HASH_COLUMN,\n"
+            f"        :OFFLOAD_SORT_COLUMNS,\n"
+            f"        :OFFLOAD_PARTITION_FUNCTIONS,\n"
+            f"        :COMMAND_EXECUTION\n"
+            f"    );\n"
+            f"    {repo_schema}.offload_repo.save_offload_metadata(:frontend_owner, :frontend_name, v_meta);\n"
+            f"END;"
+        )
+        repo_binds = model.to_repo_binds()
+        repo_binds["FRONTEND_OBJECT_OWNER"] = frontend_owner
+        repo_binds["FRONTEND_OBJECT_NAME"] = frontend_name
+        binds: dict[str, Any] = {
+            "frontend_owner": frontend_owner,
+            "frontend_name": frontend_name,
+            **repo_binds,
+        }
+
         def _save() -> None:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
                 conn = driver.connection
-                ora_obj = self._build_metadata_ora_object(conn, model)
-                self._call_proc(conn, "offload_repo.save_offload_metadata", [frontend_owner, frontend_name, ora_obj])
+                self._execute_plsql(conn, plsql, binds)
                 conn.commit()
 
         run_with_session_retry(_save)
@@ -150,10 +177,14 @@ class OracleRepositoryService:
         if self._dry_run:
             return
 
+        repo_schema = self._quoted_repo_user
+        plsql = f"BEGIN {repo_schema}.offload_repo.delete_offload_metadata(:frontend_owner, :frontend_name); END;"
+        binds = {"frontend_owner": owner_upper, "frontend_name": name_upper}
+
         def _drop() -> None:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
                 conn = driver.connection
-                self._call_proc(conn, "offload_repo.delete_offload_metadata", [owner_upper, name_upper])
+                self._execute_plsql(conn, plsql, binds)
                 conn.commit()
 
         run_with_session_retry(_drop)
@@ -174,26 +205,31 @@ class OracleRepositoryService:
         if self._dry_run:
             return None
 
+        repo_schema = self._quoted_repo_user
+        plsql = (
+            f"BEGIN\n"
+            f"    {repo_schema}.offload_repo.start_command_execution(\n"
+            f"        :execution_id,\n"
+            f"        :command_type,\n"
+            f"        :command_log_path,\n"
+            f"        :command_input,\n"
+            f"        :command_parameters,\n"
+            f"        :out_command_execution_id\n"
+            f"    );\n"
+            f"END;"
+        )
+        binds: dict[str, Any] = {
+            "execution_id": execution_id.as_bytes(),
+            "command_type": command_type,
+            "command_log_path": self._messages.get_log_fh_name(),
+            "command_input": prepared_input,
+            "command_parameters": prepared_parameters,
+        }
+
         def _start() -> int:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
-                conn = driver.connection
-                cursor = conn.cursor()
-                try:
-                    out_id = cursor.var(int)
-                    args = [
-                        execution_id.as_bytes(),
-                        command_type,
-                        self._messages.get_log_fh_name(),
-                        prepared_input,
-                        prepared_parameters,
-                        out_id,
-                    ]
-                    self._log_call("offload_repo.start_command_execution", args, VVERBOSE)
-                    cursor.callproc("offload_repo.start_command_execution", args)
-                    val = out_id.getvalue()
-                    return int(val[0] if isinstance(val, list) else val)
-                finally:
-                    cursor.close()
+                self._log_call("offload_repo.start_command_execution", list(binds.values()), VVERBOSE)
+                return self._execute_plsql_out_int(driver.connection, plsql, binds, "out_command_execution_id")
 
         return run_with_session_retry(_start)
 
@@ -204,9 +240,14 @@ class OracleRepositoryService:
         if self._dry_run:
             return
 
+        repo_schema = self._quoted_repo_user
+        plsql = f"BEGIN {repo_schema}.offload_repo.end_command_execution(:command_execution_id, :status); END;"
+        binds = {"command_execution_id": command_execution_id, "status": status}
+
         def _end() -> None:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
-                self._call_proc(driver.connection, "offload_repo.end_command_execution", [command_execution_id, status])
+                self._log_call("offload_repo.end_command_execution", [command_execution_id, status], VVERBOSE)
+                self._execute_plsql(driver.connection, plsql, binds)
 
         run_with_session_retry(_end)
 
@@ -217,19 +258,27 @@ class OracleRepositoryService:
         if self._dry_run:
             return None
 
+        repo_schema = self._quoted_repo_user
+        plsql = (
+            f"BEGIN\n"
+            f"    {repo_schema}.offload_repo.start_command_execution_step(\n"
+            f"        :execution_id,\n"
+            f"        :command_type,\n"
+            f"        :command_step,\n"
+            f"        :out_command_step_id\n"
+            f"    );\n"
+            f"END;"
+        )
+        binds: dict[str, Any] = {
+            "execution_id": execution_id.as_bytes(),
+            "command_type": command_type,
+            "command_step": command_step,
+        }
+
         def _start_step() -> int:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
-                conn = driver.connection
-                cursor = conn.cursor()
-                try:
-                    out_step_id = cursor.var(int)
-                    args = [execution_id.as_bytes(), command_type, command_step, out_step_id]
-                    self._log_call("offload_repo.start_command_execution_step", args, VVERBOSE)
-                    cursor.callproc("offload_repo.start_command_execution_step", args)
-                    val = out_step_id.getvalue()
-                    return int(val[0] if isinstance(val, list) else val)
-                finally:
-                    cursor.close()
+                self._log_call("offload_repo.start_command_execution_step", list(binds.values()), VVERBOSE)
+                return self._execute_plsql_out_int(driver.connection, plsql, binds, "out_command_step_id")
 
         return run_with_session_retry(_start_step)
 
@@ -246,13 +295,30 @@ class OracleRepositoryService:
         if self._dry_run:
             return
 
+        repo_schema = self._quoted_repo_user
+        plsql = (
+            f"BEGIN\n"
+            f"    {repo_schema}.offload_repo.end_command_execution_step(\n"
+            f"        :command_step_id,\n"
+            f"        :step_details,\n"
+            f"        :status\n"
+            f"    );\n"
+            f"END;"
+        )
+        binds: dict[str, Any] = {
+            "command_step_id": command_step_id,
+            "step_details": step_details_str,
+            "status": status,
+        }
+
         def _end_step() -> None:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
-                self._call_proc(
-                    driver.connection,
+                self._log_call(
                     "offload_repo.end_command_execution_step",
                     [command_step_id, step_details_str, status],
+                    VVERBOSE,
                 )
+                self._execute_plsql(driver.connection, plsql, binds)
 
         run_with_session_retry(_end_step)
 
@@ -267,7 +333,7 @@ class OracleRepositoryService:
         offload_partitions: list[Any] | None = None,
         offload_partition_level: int | None = None,
     ) -> int | None:
-        """Record the start of an offload transport chunk via ``offload_repo.start_offload_chunk``."""
+        """Record the start of an offload transport chunk via ``JSON_TABLE`` and ``offload_repo.start_offload_chunk``."""
         self._log(f"Recording command chunk start: {execution_id}/{chunk_number}", detail=VVERBOSE)
         self._assert_valid_start_chunk_inputs(
             execution_id,
@@ -282,35 +348,80 @@ class OracleRepositoryService:
         if self._dry_run:
             return None
 
+        partitions_json = (
+            encode_json(
+                [
+                    {
+                        "table_owner": frontend_schema,
+                        "table_name": frontend_table_name,
+                        "partition_name": partition.partition_name,
+                        "partition_level": offload_partition_level,
+                        "partition_bytes": partition.size_in_bytes,
+                        "partition_boundary": partition.partition_literal,
+                    }
+                    for partition in offload_partitions
+                ]
+            )
+            if offload_partitions
+            else None
+        )
+        repo_schema = self._quoted_repo_user
+        plsql = (
+            f"DECLARE\n"
+            f"    v_parts {repo_schema}.offload_partition_ntt := {repo_schema}.offload_partition_ntt();\n"
+            f"BEGIN\n"
+            f"    IF :partitions_json IS NOT NULL THEN\n"
+            f"        SELECT {repo_schema}.offload_partition_ot(\n"
+            f"            jt.table_owner,\n"
+            f"            jt.table_name,\n"
+            f"            jt.partition_name,\n"
+            f"            jt.partition_level,\n"
+            f"            jt.partition_bytes,\n"
+            f"            jt.partition_boundary\n"
+            f"        )\n"
+            f"        BULK COLLECT INTO v_parts\n"
+            f"        FROM JSON_TABLE(\n"
+            f"            :partitions_json,\n"
+            f"            '$[*]'\n"
+            f"            ERROR ON ERROR\n"
+            f"            COLUMNS (\n"
+            f"                ord FOR ORDINALITY,\n"
+            f"                table_owner VARCHAR2(128) PATH '$.table_owner',\n"
+            f"                table_name VARCHAR2(128) PATH '$.table_name',\n"
+            f"                partition_name VARCHAR2(128) PATH '$.partition_name',\n"
+            f"                partition_level NUMBER PATH '$.partition_level',\n"
+            f"                partition_bytes NUMBER PATH '$.partition_bytes',\n"
+            f"                partition_boundary CLOB PATH '$.partition_boundary'\n"
+            f"            )\n"
+            f"        ) jt\n"
+            f"        ORDER BY jt.ord;\n"
+            f"    END IF;\n"
+            f"    {repo_schema}.offload_repo.start_offload_chunk(\n"
+            f"        :execution_id,\n"
+            f"        :frontend_schema,\n"
+            f"        :frontend_table_name,\n"
+            f"        :backend_schema,\n"
+            f"        :backend_table_name,\n"
+            f"        :chunk_number,\n"
+            f"        v_parts,\n"
+            f"        :out_chunk_id\n"
+            f"    );\n"
+            f"END;"
+        )
+        binds: dict[str, Any] = {
+            "execution_id": execution_id.as_bytes(),
+            "frontend_schema": frontend_schema,
+            "frontend_table_name": frontend_table_name,
+            "backend_schema": backend_schema,
+            "backend_table_name": backend_table_name,
+            "chunk_number": chunk_number,
+            "partitions_json": partitions_json,
+        }
+
         def _start_chunk() -> int:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
-                conn = driver.connection
-                cursor = conn.cursor()
-                try:
-                    out_chunk_id = cursor.var(int)
-                    partitions_ntt = self._build_partitions_ora_object(
-                        conn,
-                        offload_partitions,
-                        offload_partition_level,
-                        frontend_schema,
-                        frontend_table_name,
-                    )
-                    args = [
-                        execution_id.as_bytes(),
-                        frontend_schema,
-                        frontend_table_name,
-                        backend_schema,
-                        backend_table_name,
-                        chunk_number,
-                        partitions_ntt,
-                        out_chunk_id,
-                    ]
-                    self._log_call("offload_repo.start_offload_chunk", args, VVERBOSE)
-                    cursor.callproc("offload_repo.start_offload_chunk", args)
-                    val = out_chunk_id.getvalue()
-                    return int(val[0] if isinstance(val, list) else val)
-                finally:
-                    cursor.close()
+                self._log_call("offload_repo.start_offload_chunk", list(binds.values()), VVERBOSE)
+                return self._execute_plsql_out_int(driver.connection, plsql, binds, "out_chunk_id")
 
         return run_with_session_retry(_start_chunk)
 
@@ -329,13 +440,36 @@ class OracleRepositoryService:
         if self._dry_run:
             return
 
+        repo_schema = self._quoted_repo_user
+        plsql = (
+            f"BEGIN\n"
+            f"    {repo_schema}.offload_repo.end_offload_chunk(\n"
+            f"        :chunk_id,\n"
+            f"        :row_count,\n"
+            f"        :frontend_bytes,\n"
+            f"        :transport_bytes,\n"
+            f"        :backend_bytes,\n"
+            f"        :status\n"
+            f"    );\n"
+            f"END;"
+        )
+        binds: dict[str, Any] = {
+            "chunk_id": chunk_id,
+            "row_count": row_count,
+            "frontend_bytes": frontend_bytes,
+            "transport_bytes": transport_bytes,
+            "backend_bytes": backend_bytes,
+            "status": status,
+        }
+
         def _end_chunk() -> None:
             with self._adm_registry.adm_session(action=self._trace_action) as driver:
-                self._call_proc(
-                    driver.connection,
+                self._log_call(
                     "offload_repo.end_offload_chunk",
                     [chunk_id, row_count, frontend_bytes, transport_bytes, backend_bytes, status],
+                    VVERBOSE,
                 )
+                self._execute_plsql(driver.connection, plsql, binds)
 
         run_with_session_retry(_end_chunk)
 
@@ -511,74 +645,77 @@ class OracleRepositoryService:
 
         return run_with_session_retry(_run)
 
-    def _get_ora_type(self, connection: Any, repo_type_name: str) -> Any:
-        """Return a cached ``DbObjectType`` for ``repo_type_name`` on ``connection``."""
-        qualified = f'"{self._repo_user.upper()}"."{repo_type_name.upper()}"'
-        try:
-            conn_cache = self._weak_udt_cache.setdefault(connection, {})
-            if qualified not in conn_cache:
-                conn_cache[qualified] = connection.gettype(qualified)
-            return conn_cache[qualified]
-        except TypeError:
-            key = (id(connection), qualified)
-            if key not in self._id_udt_cache:
-                self._id_udt_cache[key] = connection.gettype(qualified)
-            return self._id_udt_cache[key]
+    @property
+    def _quoted_repo_user(self) -> str:
+        """Return validated, double-quoted repository schema identifier for PL/SQL blocks."""
+        return f'"{validate_oracle_identifier(self._repo_user)}"'
 
     @staticmethod
-    def _set_ora_object_attr(connection: Any, obj: Any, attr_name: str, attr_val: Any) -> None:
-        """Assign an attribute on an Oracle ``DbObject``, wrapping ``str`` as a temporary ``CLOB`` when required."""
-        try:
-            setattr(obj, attr_name, attr_val)
-        except Exception:
-            if isinstance(attr_val, str) and hasattr(connection, "createlob"):
-                db_type_clob = getattr(sys.modules.get("oracledb"), "DB_TYPE_CLOB", None)
-                if db_type_clob is not None:
-                    setattr(obj, attr_name, connection.createlob(db_type_clob, attr_val))
-                    return
-            raise
+    def _has_direct_execute(connection: Any) -> bool:
+        """Return True when ``connection`` implements direct ``execute`` semantics (such as ``vertebra._oracle``)."""
+        if isinstance(connection, (SyncOracleClient, SyncOracleDriver)):
+            return True
+        if not callable(getattr(connection, "cursor", None)) and callable(getattr(connection, "execute", None)):
+            return True
+        return callable(getattr(type(connection), "execute", None)) or "execute" in getattr(connection, "__dict__", {})
 
-    def _build_metadata_ora_object(self, connection: Any, metadata: OffloadMetadata) -> Any:
-        """Construct and populate an ``OFFLOAD_METADATA_OT`` instance from ``metadata``."""
-        ora_type = self._get_ora_type(connection, OFFLOAD_METADATA_ORA_TYPE_NAME)
-        obj = ora_type.newobject()
-        for attr_name, attr_val in metadata.to_repo_binds().items():
-            self._set_ora_object_attr(connection, obj, attr_name, attr_val)
-        return obj
-
-    def _build_partitions_ora_object(
-        self,
-        connection: Any,
-        offload_partitions: list[Any] | None,
-        offload_partition_level: int | None,
-        frontend_schema: str,
-        frontend_table_name: str,
-    ) -> Any:
-        """Construct and populate an ``OFFLOAD_PARTITION_NTT`` collection from ``offload_partitions``."""
-        ntt_type = self._get_ora_type(connection, OFFLOAD_PARTITIONS_ORA_TYPE_NAME)
-        partitions_ntt = ntt_type.newobject()
-        if not offload_partitions:
-            return partitions_ntt
-        elem_type = self._get_ora_type(connection, OFFLOAD_PARTITION_ORA_TYPE_NAME)
-        for partition in offload_partitions:
-            part_obj = elem_type.newobject()
-            part_obj.TABLE_OWNER = frontend_schema
-            part_obj.TABLE_NAME = frontend_table_name
-            part_obj.PARTITION_NAME = partition.partition_name
-            part_obj.PARTITION_LEVEL = offload_partition_level
-            part_obj.PARTITION_BYTES = partition.size_in_bytes
-            self._set_ora_object_attr(connection, part_obj, "PARTITION_BOUNDARY", partition.partition_literal)
-            partitions_ntt.append(part_obj)
-        return partitions_ntt
-
-    def _call_proc(self, connection: Any, proc_name: str, args: list[Any]) -> None:
-        """Execute a PL/SQL procedure on ``connection`` and close its cursor."""
-        self._log_call(proc_name, args, VVERBOSE)
+    def _execute_plsql(self, connection: Any, plsql: str, binds: dict[str, Any]) -> None:
+        """Execute an anonymous PL/SQL block without OUT binds across ``vertebra._oracle`` and ``oracledb``."""
+        if self._has_direct_execute(connection):
+            connection.execute(plsql, binds)
+            return
         cursor = connection.cursor()
         try:
-            cursor.callproc(proc_name, args)
+            coerced_binds = coerce_large_parameters_sync(connection, binds)
+            cursor.execute(plsql, coerced_binds)
         finally:
             cursor.close()
+
+    def _execute_plsql_out_int(
+        self,
+        connection: Any,
+        plsql: str,
+        binds: dict[str, Any],
+        out_bind_name: str,
+    ) -> int:
+        """Execute an anonymous PL/SQL block with an integer OUT bind across ``vertebra._oracle`` and ``oracledb``."""
+        if self._has_direct_execute(connection):
+            result = connection.execute(plsql, binds, out_binds={out_bind_name: "INTEGER"})
+            out_payload = getattr(result, "out_binds", None)
+            if out_payload is None:
+                out_payload = getattr(connection, "out_binds", None)
+            return self._extract_out_int(out_payload, out_bind_name)
+        cursor = connection.cursor()
+        try:
+            coerced_binds = coerce_large_parameters_sync(connection, binds)
+            out_var = cursor.var(int)
+            cursor.execute(plsql, {**coerced_binds, out_bind_name: out_var})
+            raw_val = out_var.getvalue()
+            return int(raw_val[0] if isinstance(raw_val, (list, tuple)) else raw_val)
+        finally:
+            cursor.close()
+
+    @staticmethod
+    def _extract_out_int(out_payload: Any, out_bind_name: str) -> int:
+        """Extract an integer value from a ``vertebra._oracle`` ``out_binds`` mapping or sequence."""
+        if isinstance(out_payload, Mapping):
+            for candidate_key in (
+                out_bind_name,
+                out_bind_name.lower(),
+                f":{out_bind_name}",
+                f":{out_bind_name.lower()}",
+            ):
+                if candidate_key in out_payload:
+                    val = out_payload[candidate_key]
+                    return int(val[0] if isinstance(val, (list, tuple)) else val)
+            if out_payload:
+                first_val = next(iter(out_payload.values()))
+                return int(first_val[0] if isinstance(first_val, (list, tuple)) else first_val)
+        if isinstance(out_payload, Sequence) and not isinstance(out_payload, (str, bytes, bytearray)) and out_payload:
+            first_item = out_payload[0]
+            return int(first_item[0] if isinstance(first_item, (list, tuple)) else first_item)
+        msg = f"Missing OUT bind {out_bind_name!r} in PL/SQL execution result: {out_payload!r}"
+        raise RuntimeError(msg)
 
     @staticmethod
     def _prepare_command_parameters(command_params: str | dict[str, Any] | None) -> str | None:

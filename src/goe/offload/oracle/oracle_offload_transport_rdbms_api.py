@@ -739,21 +739,11 @@ class OffloadTransportOracleApi(OffloadTransportRdbmsApiInterface):
                     self.log("Bind values: %s" % str(source_binds), detail=VERBOSE)
                 if self._dry_run:
                     yield extractor.empty_reader(staging_columns)
-                elif hasattr(cx, "fetch_df_batches"):
+                else:
                     yield extractor.extract_record_batch_reader(
                         cx,
                         source_query,
                         source_binds,
-                        staging_columns,
-                        source_columns=source_columns,
-                    )
-                else:
-                    if source_binds:
-                        ora_cursor.execute(source_query, source_binds)
-                    else:
-                        ora_cursor.execute(source_query)
-                    yield extractor.from_cursor(
-                        ora_cursor,
                         staging_columns,
                         source_columns=source_columns,
                     )

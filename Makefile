@@ -24,12 +24,6 @@ ERROR := $(shell printf "$(RED)✖$(NC)")
 .EXPORT_ALL_VARIABLES:
 MAKEFLAGS += --no-print-directory
 
-BUILD_DIR=dist
-OFFLOAD_VERSION=$(shell sed -rn 's/version = "([a-zA-Z0-9.-]+)"/\1/p' pyproject.toml)
-GOE_WHEEL=goe_framework-$(shell echo $(OFFLOAD_VERSION)-py3-none-any.whl)
-BUILD=$(strip $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev"))
-VENV_PREFIX=.venv
-
 # If uv.toml exists, force public PyPI for pip (used by pre-commit)
 ifneq (,$(wildcard uv.toml))
 export PIP_INDEX_URL=https://pypi.org/simple
@@ -118,14 +112,20 @@ test-integration-gcp:                               ## Run BigQuery and GCS inte
 .PHONY: build
 build: clean                                        ## Build wheel and source distribution into dist/
 	@echo "${INFO} Building wheel and sdist with uv..."
-	@uv build
+	@uv build --clear
 	@echo "${OK} Build complete in dist/ ✓"
 
-.PHONY: bundle
-bundle:                                             ## Build standalone PyApp distribution
-	@echo "${INFO} Bundling standalone PyApp artifact..."
-	@uv run python tools/bundle_python.py
-	@echo "${OK} Bundle complete ✓"
+.PHONY: build-wheel
+build-wheel:                                        ## Build pure Python wheel into dist/ with uv_build
+	@echo "${INFO} Building wheel with uv..."
+	@uv build --wheel --clear
+	@echo "${OK} Wheel built in dist/ ✓"
+
+.PHONY: build-onefile
+build-onefile: build-wheel                          ## Build standalone scie-jump executable into dist/
+	@echo "${INFO} Building standalone scie-jump executable..."
+	@uv run python tools/build_scie.py build $(if $(TARGET),--target $(TARGET),)
+	@echo "${OK} Standalone executable built in dist/ ✓"
 
 .PHONY: spark-listener
 spark-listener:                                     ## Build Spark listener JARs

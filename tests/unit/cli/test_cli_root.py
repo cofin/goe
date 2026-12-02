@@ -76,8 +76,12 @@ def test_cli_help_does_not_import_heavy_backends() -> None:
         "from goe.cli.main import cli; "
         "CliRunner().invoke(cli, ['--help']); "
         "CliRunner().invoke(cli, ['offload', '--help']); "
-        "forbidden = ['goe.goe', 'goe.connect.connect', 'granian', 'httpx', 'oracledb', 'litestar', 'gcsfs']; "
-        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "CliRunner().invoke(cli, ['listener', '--help']); "
+        "forbidden = ["
+        "'goe.goe', 'goe.connect.connect', 'granian', 'httpx', 'oracledb', "
+        "'litestar', 'gcsfs', 'vertebra.supervisor', 'vertebra.agent'"
+        "]; "
+        "loaded = [f for f in forbidden if any(m == f or m.startswith(f + '.') for m in sys.modules)]; "
         "print(json.dumps(loaded))"
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)

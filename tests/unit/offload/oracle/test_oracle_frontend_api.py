@@ -6,9 +6,16 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
+import numpy as np
+import oracledb as cxo
+import pytest
+
+from goe.offload.frontend_api import FrontendApiException, QueryParameter
 from goe.offload.frontend_cache import FrontendCatalogCache
 from goe.offload.oracle.catalog import (
     OracleCatalogService,
@@ -46,9 +53,11 @@ class _FakeDriver:
 class _FakeRegistry:
     def __init__(self, driver: _FakeDriver | None = None) -> None:
         self.driver = driver or _FakeDriver()
+        self.actions: list[str] = []
 
     @contextmanager
-    def adm_session(self) -> Any:
+    def adm_session(self, *, action: str = "adm") -> Any:
+        self.actions.append(action)
         yield self.driver
 
 
@@ -195,6 +204,7 @@ def test_oracle_frontend_api_ddl_invalidates_cache() -> None:
         "ORACLE",
         _DummyMessages(),
         do_not_connect=True,
+        trace_action="DdlCacheCheck",
         registry=reg,
         catalog_cache=cache,
         catalog_service=svc,
@@ -206,6 +216,278 @@ def test_oracle_frontend_api_ddl_invalidates_cache() -> None:
     api.execute_ddl('DROP TABLE "SH"."SALES"', log_level=None)
     api.get_columns("SH", "SALES")
     assert svc.table_calls == 2
+    assert reg.actions == ["DdlCacheCheck", "DdlCacheCheck", "DdlCacheCheck"]
+
+
+def test_oracle_frontend_api_ttc_lease_uses_set_session_attrs() -> None:
+    class _TTCLeaseClient:
+        def __init__(self) -> None:
+            self.attrs: list[dict[str, Any]] = []
+
+        def set_session_attrs(self, **kwargs: Any) -> None:
+            self.attrs.append(kwargs)
+
+        def cursor(self) -> Any:
+            class _Cur:
+                def execute(self, sql: str, params: Any = None) -> None:
+                    del sql, params
+
+                def close(self) -> None:
+                    pass
+
+            return _Cur()
+
+        def ping(self) -> None:
+            pass
+
+    leased = _TTCLeaseClient()
+
+    class _LeaseRegistry:
+        def __init__(self) -> None:
+            self.released: list[Any] = []
+
+        def lease(self, role: str, *, action: str) -> Any:
+            assert role == "adm"
+            leased.set_session_attrs(module="GOE", action=action)
+            return leased
+
+        def release(self, role: str, conn: Any, *, discard: bool = False) -> None:
+            del role, discard
+            self.released.append(conn)
+
+        def driver_for(self, conn: Any, role: str = "adm") -> Any:
+            del conn, role
+            return _FakeDriver()
+
+    reg: Any = _LeaseRegistry()
+    api = OracleFrontendApi(
+        _dummy_options(),
+        "ORACLE",
+        _DummyMessages(),
+        do_not_connect=False,
+        trace_action="TTCFrontend",
+        registry=reg,
+        catalog_cache=FrontendCatalogCache(catalog_service=_StubCatalogService()),
+        catalog_service=_StubCatalogService(),
+    )
+    api.execute_ddl('DROP TABLE "SH"."SALES"', log_level=None, trace_action="DropTable")
+    api.close()
+    assert reg.released == [leased]
+    assert any(item.get("action") == "DropTable" for item in leased.attrs)
+
+
+class _StrictTTCCursor:
+    """Test double mirroring SyncOracleCursor without rowfactory, prepare, callfunc, or callproc."""
+
+    def __init__(
+        self,
+        *,
+        description: list[tuple[Any, ...]] | None = None,
+        rows: list[tuple[Any, ...]] | None = None,
+        out_binds: dict[str, Any] | None = None,
+        fail_on_execute: BaseException | None = None,
+    ) -> None:
+        self.description = description
+        self._rows = list(rows or [])
+        self._out_binds_template = out_binds
+        self._fail_on_execute = fail_on_execute
+        self.out_binds: dict[str, Any] | None = None
+        self.executed: list[tuple[str, Any, Any]] = []
+        self.executemany_calls: list[tuple[str, list[Any]]] = []
+        self.closed = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "rowfactory":
+            msg = "SyncOracleCursor does not support rowfactory"
+            raise AttributeError(msg)
+        super().__setattr__(name, value)
+
+    def execute(self, sql: str, params: Any = None, *, out_binds: Any = None) -> "_StrictTTCCursor":
+        self.executed.append((sql, params, out_binds))
+        if self._fail_on_execute is not None:
+            raise self._fail_on_execute
+        if out_binds is not None and self._out_binds_template is not None:
+            self.out_binds = dict(self._out_binds_template)
+        return self
+
+    def executemany(self, sql: str, seq_of_params: list[Any]) -> "_StrictTTCCursor":
+        self.executemany_calls.append((sql, list(seq_of_params)))
+        return self
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _StrictTTCClient:
+    """Test double mirroring SyncOracleClient without gettype."""
+
+    def __init__(self, cursor: _StrictTTCCursor) -> None:
+        self._cursor = cursor
+        self.attrs: list[dict[str, Any]] = []
+        self.commits = 0
+
+    def set_session_attrs(self, **kwargs: Any) -> None:
+        self.attrs.append(kwargs)
+
+    def cursor(self) -> _StrictTTCCursor:
+        return self._cursor
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def ping(self) -> None:
+        pass
+
+
+def test_ttc_query_as_dict_maps_rows_without_rowfactory() -> None:
+    """Verify as_dict=True maps fetchall and fetchone rows via _cursor_row_to_dict on TTC cursors."""
+    cursor = _StrictTTCCursor(
+        description=[("ID", None, None, None, None, None, None), ("NAME", None, None, None, None, None, None)],
+        rows=[(1, "alpha"), (2, "beta")],
+    )
+    client = _StrictTTCClient(cursor)
+    api = OracleFrontendApi(
+        _dummy_options(),
+        "ORACLE",
+        _DummyMessages(),
+        existing_connection=client,
+        trace_action="TTCDict",
+        registry=_FakeRegistry(),
+    )
+
+    all_rows = api.execute_query_fetch_all("SELECT id, name FROM sh.sales", as_dict=True)
+    one_row = api.execute_query_fetch_one("SELECT id, name FROM sh.sales WHERE id = 1", as_dict=True)
+    assert all_rows == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+    assert one_row == {"id": 1, "name": "alpha"}
+    assert cursor.closed is True
+
+    empty_cursor = _StrictTTCCursor(description=[("ID", None, None, None, None, None, None)], rows=[])
+    api._db_conn = _StrictTTCClient(empty_cursor)
+    assert api.execute_query_fetch_one("SELECT id FROM sh.sales WHERE 1 = 0", as_dict=True) is None
+
+
+def test_ttc_executemany_passes_sql_without_prepare() -> None:
+    """Verify _executemany_dml passes SQL directly to cursor.executemany without cursor.prepare."""
+    cursor = _StrictTTCCursor()
+    client = _StrictTTCClient(cursor)
+    api = OracleFrontendApi(
+        _dummy_options(),
+        "ORACLE",
+        _DummyMessages(),
+        existing_connection=client,
+        trace_action="BaseAction",
+        registry=_FakeRegistry(),
+    )
+    sql = "INSERT INTO sh.t (id) VALUES (:id)"
+    batches = [
+        [QueryParameter("id", 1)],
+        [QueryParameter("id", 2)],
+        [QueryParameter("id", 3)],
+    ]
+    api.executemany_dml(sql, query_params=batches, batch_size=2, trace_action="BatchInsert")
+    assert cursor.executemany_calls == [
+        (sql, [{"id": 1}, {"id": 2}]),
+        (sql, [{"id": 3}]),
+    ]
+    assert cursor.closed is True
+    assert client.attrs[-1]["action"] == "BaseAction"
+
+
+def test_ttc_plsql_function_low_high_dates_ddl_and_type_object() -> None:
+    """Verify TTC anonymous PL/SQL out_binds for execute_function, low/high dates, _get_ddl, and gettype error."""
+    fn_cursor = _StrictTTCCursor(out_binds={"ret_val": "23.0.0"})
+    fn_client = _StrictTTCClient(fn_cursor)
+    api = OracleFrontendApi(
+        _dummy_options(),
+        "ORACLE",
+        _DummyMessages(),
+        existing_connection=fn_client,
+        trace_action="TTCOps",
+        registry=_FakeRegistry(),
+    )
+
+    version = api.execute_function("offload.get_init_param", return_type=str, arg_list=["compatible"], commit=True)
+    assert version == "23.0.0"
+    assert fn_client.commits == 1
+    fn_sql, fn_binds, fn_out = fn_cursor.executed[0]
+    assert fn_sql == "BEGIN :ret_val := offload.get_init_param(:arg_0); END;"
+    assert fn_binds == {"arg_0": "compatible"}
+    assert fn_out == {"ret_val": "VARCHAR2"}
+
+    proc_cursor = _StrictTTCCursor()
+    api._db_conn = _StrictTTCClient(proc_cursor)
+    assert api.execute_function("offload.noop_proc", arg_list=["x"]) is None
+    assert proc_cursor.executed[0] == ("BEGIN offload.noop_proc(:arg_0); END;", {"arg_0": "x"}, None)
+
+    with pytest.raises(FrontendApiException, match="not supported on TTC"):
+        api.execute_function("offload.obj_fn", return_type=cxo.DB_TYPE_OBJECT, return_type_name="MY_OBJ")
+
+    low_dt = datetime(2025, 1, 1, 0, 0, 0)
+    high_dt = datetime(2025, 12, 31, 0, 0, 0)
+    date_cursor = _StrictTTCCursor(out_binds={"low_date": low_dt, "high_date": high_dt})
+    api._db_conn = _StrictTTCClient(date_cursor)
+    low_val, high_val = api.oracle_get_column_low_high_dates("SH", "SALES", "TIME_ID")
+    assert low_val == np.datetime64(low_dt)
+    assert high_val == np.datetime64(high_dt)
+    date_sql, date_binds, date_out = date_cursor.executed[0]
+    assert "offload.get_column_low_high_dates" in date_sql
+    assert date_binds == {"owner": "SH", "table_name": "SALES", "column_name": "TIME_ID"}
+    assert date_out == {"low_date": "DATE", "high_date": "DATE"}
+
+    ddl_cursor = _StrictTTCCursor(out_binds={"ddl": "CREATE TABLE sh.sales (id NUMBER)\n"})
+    api._db_conn = _StrictTTCClient(ddl_cursor)
+    ddl_lines = api.get_object_ddl("sh", "sales", "TABLE", as_list=True, terminate_sql=True)
+    assert ddl_lines == ["CREATE TABLE sh.sales (id NUMBER)", ";"]
+    assert ddl_cursor.executed[0][2] == {"ddl": "CLOB"}
+
+    with pytest.raises(FrontendApiException, match="gettype"):
+        api.oracle_get_type_object("GOE_REPO.OFFLOAD_METADATA_OT")
+
+
+def test_oracledb_get_ddl_and_ddl_error_cleanup_and_create_new_connection() -> None:
+    """Verify oracledb LOB DDL read, try/finally cleanup on DDL error, and create_new_connection registry routing."""
+    lob = MagicMock()
+    lob.read.return_value = "CREATE TABLE sh.sales (id NUMBER)"
+    ddl_var = MagicMock()
+    ddl_var.getvalue.return_value = lob
+    ora_cursor = MagicMock()
+    ora_cursor.var.return_value = ddl_var
+    ora_conn = MagicMock()
+    ora_conn.cursor.return_value = ora_cursor
+
+    reg = MagicMock()
+    new_conn_sentinel = object()
+    reg.connect_user.return_value = new_conn_sentinel
+
+    api = OracleFrontendApi(
+        _dummy_options(),
+        "ORACLE",
+        _DummyMessages(),
+        existing_connection=ora_conn,
+        trace_action="BaseTrace",
+        registry=reg,
+    )
+    assert api.get_object_ddl("sh", "sales", "TABLE", terminate_sql=True) == "CREATE TABLE sh.sales (id NUMBER);"
+    ora_cursor.var.assert_called_once_with(cxo.DB_TYPE_CLOB)
+
+    created = api.create_new_connection("ALT_USER", "alt-pass", trace_action_override="AltAction")
+    assert created is new_conn_sentinel
+    reg.connect_user.assert_called_once_with("ALT_USER", "alt-pass", action="AltAction")
+
+    failing_cursor = _StrictTTCCursor(fail_on_execute=RuntimeError("ORA-00942"))
+    failing_client = _StrictTTCClient(failing_cursor)
+    api._db_conn = failing_client
+    with pytest.raises(RuntimeError, match="ORA-00942"):
+        api.execute_ddl('DROP TABLE "SH"."MISSING"', log_level=None, trace_action="FailAction")
+    assert failing_cursor.closed is True
+    assert failing_client.attrs[-2]["action"] == "FailAction"
+    assert failing_client.attrs[-1]["action"] == "BaseTrace"
 
 
 def _dummy_options() -> Any:

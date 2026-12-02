@@ -264,7 +264,7 @@ def optional_hadoop_dependency_exception(e: Exception) -> bool:
 
 
 def optional_sql_server_dependency_exception(e: Exception) -> bool:
-    return any(tok in str(e) for tok in ("mssql_python", "mssql-python", "sql_server"))
+    return any(tok in str(e) for tok in ("vertebra._mssql", "vertebra-mssql", "sql_server"))
 
 
 def optional_snowflake_dependency_exception(e: Exception) -> bool:
@@ -272,7 +272,7 @@ def optional_snowflake_dependency_exception(e: Exception) -> bool:
 
 
 def optional_synapse_dependency_exception(e: Exception) -> bool:
-    return "pyodbc" in str(e)
+    return any(tok in str(e) for tok in ("vertebra._mssql", "vertebra-mssql", "synapse"))
 
 
 def build_mock_options(mock_env: dict):

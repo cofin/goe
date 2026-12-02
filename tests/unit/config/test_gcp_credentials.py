@@ -4,6 +4,7 @@
 """Unit tests for goe.config.gcp_credentials ADC, impersonation, and project resolution."""
 
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,6 +19,8 @@ from goe.config.gcp_credentials import (
     CREDENTIAL_TYPE_IMPERSONATED,
     CREDENTIAL_TYPE_SERVICE_ACCOUNT_KEY,
     DEFAULT_GCP_SCOPES,
+    build_gcp_auth_options,
+    build_gcp_token_cache,
     clear_gcp_credentials_cache,
     resolve_gcloud_impersonation_principal,
     resolve_gcp_credentials,
@@ -25,6 +28,7 @@ from goe.config.gcp_credentials import (
 from goe.exceptions import OffloadOptionError
 
 GCP_ENV_VARS = (
+    "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_QUOTA_PROJECT",
     "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
@@ -172,3 +176,129 @@ def test_resolve_gcloud_impersonation_principal(
         google_dataproc_impersonate_service_account=dataproc_sa, google_impersonate_service_account=general_sa
     )
     assert resolve_gcloud_impersonation_principal(config) == expected
+
+
+def test_build_gcp_auth_options_and_token_cache_bind_impersonation_and_quota(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    adc_path = tmp_path / "adc.json"
+    adc_path.write_text(
+        '{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path))
+    config = make_config(
+        google_cloud_project="cfg-proj",
+        google_cloud_quota_project="quota-proj",
+        google_impersonate_service_account=TARGET_SA,
+    )
+    with mock.patch.object(gcp_credentials.google.auth, "default", return_value=(user_creds(), "adc-proj")) as adc:
+        options = build_gcp_auth_options(config)
+        cache_one = build_gcp_token_cache(config)
+        cache_two = build_gcp_token_cache(config)
+    assert options == {
+        "allow_ambient_adc": "true",
+        "application_credentials_path": str(adc_path),
+        "target_service_account": TARGET_SA,
+        "quota_project_id": "quota-proj",
+        "project_id": "cfg-proj",
+        "scopes": DEFAULT_GCP_SCOPES[0],
+    }
+    assert cache_one is cache_two
+    assert adc.call_count == 1
+
+
+def test_build_gcp_auth_options_skips_adc_when_explicit_project_and_no_impersonation() -> None:
+    """Explicit project without impersonation avoids calling google.auth.default()."""
+    config = make_config(google_cloud_project="cfg-proj", google_cloud_quota_project="quota-proj")
+    with mock.patch.object(gcp_credentials.google.auth, "default") as adc:
+        options = build_gcp_auth_options(config)
+        cache_one = build_gcp_token_cache(config)
+        cache_two = build_gcp_token_cache(config)
+    adc.assert_not_called()
+    assert options == {
+        "allow_ambient_adc": "true",
+        "quota_project_id": "quota-proj",
+        "project_id": "cfg-proj",
+        "scopes": DEFAULT_GCP_SCOPES[0],
+    }
+    assert cache_one is cache_two
+
+
+def test_build_gcp_auth_options_and_token_cache_omit_target_sa_when_adc_already_impersonates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Matching already-impersonated ADC omits target_service_account and caches resolved auth options."""
+    adc_path = tmp_path / "impersonated_adc.json"
+    adc_path.write_text(
+        '{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path))
+    adc = impersonated_credentials.Credentials(
+        source_credentials=user_creds(),
+        target_principal=TARGET_SA,
+        target_scopes=list(DEFAULT_GCP_SCOPES),
+    )
+    config = make_config(google_cloud_project="cfg-proj", google_impersonate_service_account=TARGET_SA)
+    with mock.patch.object(gcp_credentials.google.auth, "default", return_value=(adc, "adc-proj")) as adc_default:
+        options = build_gcp_auth_options(config)
+        options["mutated"] = "should-not-stick"
+        cached_options = build_gcp_auth_options(config)
+        cache_one = build_gcp_token_cache(config)
+        cache_two = build_gcp_token_cache(config)
+    assert "target_service_account" not in cached_options
+    assert cached_options == {
+        "allow_ambient_adc": "true",
+        "application_credentials_path": str(adc_path),
+        "project_id": "cfg-proj",
+        "scopes": DEFAULT_GCP_SCOPES[0],
+    }
+    assert cache_one is cache_two
+    assert adc_default.call_count == 1
+
+
+def test_auth_options_and_bundle_caches_key_on_app_creds_and_clear_completely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Changing GOOGLE_APPLICATION_CREDENTIALS or clearing caches forces fresh ADC resolution."""
+    creds_a = tmp_path / "adc_a.json"
+    creds_b = tmp_path / "adc_b.json"
+    creds_a.write_text("{}", encoding="utf-8")
+    creds_b.write_text("{}", encoding="utf-8")
+    config = make_config(bigquery_dataset_project="bq-proj")
+
+    with mock.patch.object(gcp_credentials.google.auth, "default", return_value=(user_creds(), "adc-proj")) as adc:
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(creds_a))
+        opts_a = build_gcp_auth_options(config)
+        opts_a_repeat = build_gcp_auth_options(config)
+        bundle_a = resolve_gcp_credentials(config)
+        bundle_a_repeat = resolve_gcp_credentials(config)
+        assert adc.call_count == 2
+        assert opts_a == opts_a_repeat
+        assert bundle_a is bundle_a_repeat
+
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(creds_b))
+        opts_b = build_gcp_auth_options(config)
+        bundle_b = resolve_gcp_credentials(config)
+        assert adc.call_count == 4
+        assert opts_b["application_credentials_path"] == str(creds_b)
+        assert bundle_b is not bundle_a
+
+        clear_gcp_credentials_cache()
+        build_gcp_auth_options(config)
+        assert adc.call_count == 5
+
+
+def test_build_gcp_token_cache_rejects_conflicting_impersonated_adc() -> None:
+    adc = impersonated_credentials.Credentials(
+        source_credentials=user_creds(),
+        target_principal="other-sa@proj.iam.gserviceaccount.com",
+        target_scopes=list(DEFAULT_GCP_SCOPES),
+    )
+    config = make_config(google_impersonate_service_account=TARGET_SA)
+    with (
+        mock.patch.object(gcp_credentials.google.auth, "default", return_value=(adc, "adc-proj")),
+        pytest.raises(OffloadOptionError, match="already impersonating"),
+    ):
+        build_gcp_token_cache(config)

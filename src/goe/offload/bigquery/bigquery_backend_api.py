@@ -10,19 +10,24 @@ import logging
 import re
 import time
 import traceback
+from collections.abc import Sequence
 from datetime import datetime
 from math import ceil
 from textwrap import dedent
 from typing import Any, ClassVar
 
 import msgspec
+import pyarrow as pa
 from google.api_core.client_info import ClientInfo
 from google.cloud import bigquery, kms
 from google.cloud.exceptions import NotFound
 from numpy import datetime64
+from vertebra._bigquery import SyncBigQueryClient
+from vertebra._vertebra import ArrowCursor as _RustArrowCursor
+from vertebra._vertebra import BigQueryError
 
 from goe import __version__ as GOE_VERSION
-from goe.config.gcp_credentials import resolve_gcp_credentials
+from goe.config.gcp_credentials import build_gcp_auth_options, resolve_gcp_credentials
 from goe.observability.bigquery import merge_trace_labels, record_bigquery_job_metadata, traced_bigquery_job
 from goe.offload.backend_api import (
     CONNECT_DETAIL,
@@ -47,6 +52,7 @@ from goe.offload.bigquery.ingest_strategy import (
     BigQueryIngestStrategyProtocol,
     BigQueryLoadRequest,
     BigQueryLoadResult,
+    GcsLoadJobStrategy,
     select_bigquery_ingest_strategy,
 )
 from goe.offload.offload_constants import (
@@ -139,6 +145,8 @@ class BackendBigQueryApi(BackendApiInterface):
             logger.info("* Dry run *")
 
         self._client = None
+        self._do_not_connect = bool(do_not_connect)
+        self._storage_client: SyncBigQueryClient | None = None
         self._bigquery_dataset_location = connection_options.bigquery_dataset_location or None
         self._bigquery_dataset_project = connection_options.bigquery_dataset_project or None
 
@@ -322,11 +330,17 @@ class BackendBigQueryApi(BackendApiInterface):
         return results
 
     def close(self) -> None:
-        """Close the BigQuery client once; safe on partially initialised objects and repeated calls."""
+        """Close REST and Storage BigQuery clients once; safe on partially initialised objects and repeated calls."""
+        storage_client = getattr(self, "_storage_client", None)
         client = getattr(self, "_client", None)
-        if client is not None:
-            client.close()
-            self._client = None
+        self._storage_client = None
+        self._client = None
+        try:
+            if storage_client is not None:
+                storage_client.close()
+        finally:
+            if client is not None:
+                client.close()
 
     def compute_stats(
         self,
@@ -1563,14 +1577,62 @@ LIMIT 1""" % {
             payload_bytes=effective_request.payload_bytes,
             has_arrow_source=effective_request.arrow_source is not None,
         )
+        effective_write_client: Any = write_client
+        if (
+            effective_write_client is None
+            and not effective_request.dry_run
+            and not isinstance(active_strategy, GcsLoadJobStrategy)
+        ):
+            effective_write_client = self._get_storage_client()
+            if effective_write_client is None:
+                raise BackendApiException("BigQuery Storage Write client is not connected")
         result = active_strategy.execute(
             effective_request,
             bq_client=self._client,
             log_fn=self._log,
-            write_client=write_client,
+            write_client=effective_write_client,
         )
         self.catalog.on_load_table(effective_request.dataset, effective_request.table)
         return result
+
+    def read_table_arrow(
+        self,
+        db_name: str,
+        table_name: str,
+        *,
+        columns: Sequence[str] | None = None,
+        row_restriction: str | None = None,
+    ) -> pa.RecordBatchReader:
+        """Stream a BigQuery table over VTBARROW shared memory via SyncBigQueryClient.read_table_arrow."""
+        if not db_name or not table_name:
+            raise BackendApiException("read_table_arrow requires non-empty db_name and table_name")
+        storage_client = self._get_storage_client()
+        if storage_client is None:
+            raise BackendApiException("BigQuery Storage Read client is not connected")
+        project_id = self._effective_project_name()
+        selected_fields = list(columns) if columns else None
+        with traced_bigquery_job("storage_read", project_id):
+            try:
+                arrow_cursor = storage_client.read_table_arrow(
+                    project_id=project_id,
+                    dataset_id=db_name,
+                    table_id=table_name,
+                    selected_fields=selected_fields,
+                    row_restriction=row_restriction,
+                )
+            except BackendApiException:
+                raise
+            except (BigQueryError, RuntimeError, OSError, ValueError) as exc:
+                raise BackendApiException(
+                    f"BigQuery Storage Read read_table_arrow failed on {project_id}.{db_name}.{table_name}: {exc}"
+                ) from exc
+            if isinstance(arrow_cursor, pa.RecordBatchReader):
+                return arrow_cursor
+            try:
+                return pa.RecordBatchReader.from_stream(arrow_cursor)
+            finally:
+                if isinstance(arrow_cursor, _RustArrowCursor):
+                    arrow_cursor.release()
 
     def _add_kms_key_to_job_config(self, job_config):
         """Add kms key details (if set) to job config"""
@@ -1883,6 +1945,21 @@ LIMIT 1""" % {
             location=self._bigquery_dataset_location,
             client_info=ClientInfo(user_agent=f"goe/{GOE_VERSION}"),
         )
+
+    def _get_storage_client(self) -> SyncBigQueryClient | None:
+        """Lazily initialize SyncBigQueryClient bound to the resolved GOE GCP auth options."""
+        if self._storage_client is not None:
+            return self._storage_client
+        if self._do_not_connect:
+            return None
+        auth_options = build_gcp_auth_options(self._connection_options)
+        self._storage_client = SyncBigQueryClient(
+            project_id=self._effective_project_name(),
+            location=self._bigquery_dataset_location,
+            labels=self.job_labels() or None,
+            auth_options=auth_options,
+        )
+        return self._storage_client
 
     def _get_kms_client(self):
         """Return a Cloud KMS client bound to the shared GOE Google Cloud credentials."""

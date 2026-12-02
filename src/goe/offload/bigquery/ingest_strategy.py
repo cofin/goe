@@ -3,26 +3,25 @@
 
 """Pluggable BigQuery data ingestion strategies (GCS Load Job, Direct Arrow Upload, Storage Write API)."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import pyarrow as pa
 from google.cloud import bigquery
+from vertebra._bigquery import SyncBigQueryClient
+from vertebra._vertebra import BigQueryError
 
+from goe.config.gcp_credentials import build_gcp_auth_options
 from goe.observability.bigquery import (
     record_bigquery_job_metadata,
     record_bigquery_stream_metadata,
     traced_bigquery_job,
 )
 from goe.offload.backend_api import BackendApiException
-from goe.offload.bigquery.bigquery_load_job import (
-    PARQUET_DECIMAL_TARGET_TYPES,
-    build_staging_load_job_config,
-)
+from goe.offload.bigquery.bigquery_load_job import build_staging_load_job_config
 from goe.offload.offload_constants import FILE_STORAGE_FORMAT_PARQUET
 from goe.offload.offload_messages import VERBOSE, VVERBOSE
 from goe.typing import FrozenBaseStruct
-from goe.util.module_loader import import_optional
 
 __all__ = [
     "DIRECT_ARROW_UPLOAD_THRESHOLD_BYTES",
@@ -37,11 +36,10 @@ __all__ = [
 ]
 
 DIRECT_ARROW_UPLOAD_THRESHOLD_BYTES = 10 * 1024 * 1024
+_MAX_APPEND_ROWS_BATCH_BYTES = 9 * 1024 * 1024
+_APPEND_ROWS_FRAME_HEADROOM_BYTES = 64 * 1024
 
 type BigQueryIngestMode = Literal["AUTO", "GCS_LOAD_JOB", "DIRECT_ARROW", "STORAGE_WRITE"]
-
-_bq_storage = import_optional("google.cloud.bigquery_storage_v1")
-_bq_storage_types = import_optional("google.cloud.bigquery_storage_v1.types")
 
 
 class BigQueryLoadRequest(FrozenBaseStruct, frozen=True):
@@ -163,7 +161,7 @@ class GcsLoadJobStrategy:
 
 
 class DirectArrowUploadStrategy:
-    """Uploads < 10 MiB Arrow tables or RecordBatchReaders directly without a GCS staging round-trip."""
+    """Uploads < 10 MiB Arrow tables or RecordBatchReaders directly via SyncBigQueryClient.append_arrow."""
 
     strategy_name = "DIRECT_ARROW"
 
@@ -183,9 +181,12 @@ class DirectArrowUploadStrategy:
         log_fn: Callable[..., None] | None = None,
         write_client: Any = None,
     ) -> BigQueryLoadResult:
-        """Upload an in-memory Arrow Table or RecordBatchReader via load_table_from_dataframe."""
+        """Stream an in-memory Arrow Table, RecordBatchReader, or RecordBatch via SyncBigQueryClient.append_arrow."""
+        _ = bq_client
         if request.arrow_source is None:
             raise BackendApiException("DirectArrowUploadStrategy requires a non-None arrow_source")
+        _validate_arrow_source(request.arrow_source)
+        _validate_arrow_write_disposition(request.write_disposition, self.strategy_name)
         cmd = self.format_log_command(request)
         if log_fn is not None:
             log_fn(cmd, detail=VERBOSE)
@@ -195,54 +196,19 @@ class DirectArrowUploadStrategy:
                 destination=request.destination,
                 commands=(cmd,),
             )
-        assert bq_client is not None
-        arrow_table = self._coerce_arrow_table(request.arrow_source)
-        job_config = bigquery.LoadJobConfig(
-            source_format=bigquery.SourceFormat.PARQUET,
-            write_disposition=request.write_disposition,
-            decimal_target_types=PARQUET_DECIMAL_TARGET_TYPES,
-            labels=dict(request.labels),
+        return _execute_arrow_stream_append(
+            request=request,
+            strategy_name=self.strategy_name,
+            operation="direct_arrow_load",
+            cmd=cmd,
+            write_client=write_client,
+            log_fn=log_fn,
+            completion_prefix="BigQuery direct Arrow stream",
         )
-        if request.kms_key_name:
-            job_config.destination_encryption_configuration = bigquery.EncryptionConfiguration(
-                kms_key_name=request.kms_key_name
-            )
-        with traced_bigquery_job("direct_arrow_load", bq_client.project) as bq_job:
-            load_job = bq_client.load_table_from_dataframe(
-                arrow_table,
-                request.destination,
-                job_config=job_config,
-            )
-            load_job.result()
-            record_bigquery_job_metadata(bq_job, load_job, "direct_arrow_load")
-            output_rows = getattr(load_job, "output_rows", arrow_table.num_rows)
-            if log_fn is not None:
-                log_fn(
-                    f"BigQuery direct Arrow load job {load_job.job_id} loaded {output_rows} rows",
-                    detail=VVERBOSE,
-                )
-            return BigQueryLoadResult(
-                strategy_name=self.strategy_name,
-                destination=request.destination,
-                commands=(cmd,),
-                job_id=getattr(load_job, "job_id", None),
-                output_rows=output_rows,
-                output_bytes=getattr(load_job, "output_bytes", arrow_table.nbytes),
-            )
-
-    @staticmethod
-    def _coerce_arrow_table(source: Any) -> pa.Table:
-        if isinstance(source, pa.Table):
-            return source
-        if isinstance(source, pa.RecordBatchReader):
-            return source.read_all()
-        if isinstance(source, pa.RecordBatch):
-            return pa.Table.from_batches([source])
-        raise BackendApiException(f"Unsupported Arrow source type: {type(source)}")
 
 
 class StorageWriteStreamStrategy:
-    """Streams Arrow IPC batches via BigQuery Storage Write API PENDING streams with atomic commit."""
+    """Streams Arrow IPC batches via SyncBigQueryClient.append_arrow PENDING streams with atomic commit."""
 
     strategy_name = "STORAGE_WRITE"
 
@@ -259,9 +225,12 @@ class StorageWriteStreamStrategy:
         log_fn: Callable[..., None] | None = None,
         write_client: Any = None,
     ) -> BigQueryLoadResult:
-        """Stream Arrow RecordBatches into a PENDING stream, finalize, and atomically commit."""
+        """Stream Arrow IPC batches into a PENDING stream, finalize, and atomically commit via SyncBigQueryClient."""
+        _ = bq_client
         if request.arrow_source is None:
             raise BackendApiException("StorageWriteStreamStrategy requires a non-None arrow_source")
+        _validate_arrow_source(request.arrow_source)
+        _validate_arrow_write_disposition(request.write_disposition, self.strategy_name)
         cmd = self.format_log_command(request)
         if log_fn is not None:
             log_fn(cmd, detail=VERBOSE)
@@ -271,103 +240,15 @@ class StorageWriteStreamStrategy:
                 destination=request.destination,
                 commands=(cmd,),
             )
-        bq_storage = _bq_storage or import_optional("google.cloud.bigquery_storage_v1")
-        bq_storage_types = _bq_storage_types or import_optional("google.cloud.bigquery_storage_v1.types")
-        if bq_storage is None or bq_storage_types is None:
-            raise BackendApiException("google-cloud-bigquery-storage is required for StorageWriteStreamStrategy")
-        client = write_client or bq_storage.BigQueryWriteClient(credentials=getattr(bq_client, "_credentials", None))
-        schema, batches = self._iter_arrow_batches(request.arrow_source)
-        with traced_bigquery_job("storage_write", request.project) as bq_job:
-            write_stream = client.create_write_stream(
-                parent=request.table_path,
-                write_stream=bq_storage_types.WriteStream(type_=bq_storage_types.WriteStream.Type.PENDING),
-            )
-            stream_name = str(write_stream.name)
-            total_rows = 0
-            total_bytes = 0
-            requests = self._build_append_requests(
-                bq_storage_types,
-                stream_name,
-                schema,
-                batches,
-            )
-            responses = client.append_rows(iter(requests))
-            for response in responses:
-                error = getattr(response, "error", None)
-                if error is not None and getattr(error, "code", 0) != 0:
-                    raise BackendApiException(
-                        f"BigQuery Storage Write append_rows error on {stream_name}: {error.message}"
-                    )
-            for req in requests:
-                batch_rows = getattr(req.arrow_rows.rows, "row_count", 0)
-                batch_bytes = len(getattr(req.arrow_rows.rows, "serialized_record_batch", b""))
-                total_rows += int(batch_rows)
-                total_bytes += int(batch_bytes)
-            client.finalize_write_stream(name=stream_name)
-            commit_resp = client.batch_commit_write_streams(
-                parent=request.table_path,
-                write_streams=[stream_name],
-            )
-            stream_errors = list(getattr(commit_resp, "stream_errors", None) or ())
-            if stream_errors:
-                messages = ", ".join(str(getattr(err, "error_message", err)) for err in stream_errors)
-                raise BackendApiException(f"BigQuery Storage Write batch_commit_write_streams failed: {messages}")
-            record_bigquery_stream_metadata(
-                bq_job,
-                request.project,
-                stream_name,
-                total_rows,
-                total_bytes,
-            )
-            if log_fn is not None:
-                log_fn(
-                    f"BigQuery Storage Write stream {stream_name} committed {total_rows} rows",
-                    detail=VVERBOSE,
-                )
-            return BigQueryLoadResult(
-                strategy_name=self.strategy_name,
-                destination=request.destination,
-                commands=(cmd,),
-                output_rows=total_rows,
-                output_bytes=total_bytes,
-                stream_names=(stream_name,),
-            )
-
-    @staticmethod
-    def _iter_arrow_batches(source: Any) -> tuple[pa.Schema, list[pa.RecordBatch]]:
-        if isinstance(source, pa.Table):
-            return source.schema, source.to_batches()
-        if isinstance(source, pa.RecordBatchReader):
-            return source.schema, list(source)
-        if isinstance(source, pa.RecordBatch):
-            return source.schema, [source]
-        raise BackendApiException(f"Unsupported Arrow source type for Storage Write: {type(source)}")
-
-    @staticmethod
-    def _build_append_requests(
-        bq_storage_types: Any,
-        stream_name: str,
-        schema: pa.Schema,
-        batches: list[pa.RecordBatch],
-    ) -> list[Any]:
-        serialized_schema = schema.serialize().to_pybytes()
-        requests: list[Any] = []
-        for idx, batch in enumerate(batches):
-            if batch.num_rows == 0:
-                continue
-            arrow_rows = bq_storage_types.AppendRowsRequest.ArrowData()
-            if idx == 0 or not requests:
-                arrow_rows.writer_schema = bq_storage_types.ArrowSchema(serialized_schema=serialized_schema)
-            arrow_rows.rows = bq_storage_types.ArrowRecordBatch(
-                serialized_record_batch=batch.serialize().to_pybytes(),
-                row_count=batch.num_rows,
-            )
-            req = bq_storage_types.AppendRowsRequest(
-                write_stream=stream_name if (idx == 0 or not requests) else "",
-                arrow_rows=arrow_rows,
-            )
-            requests.append(req)
-        return requests
+        return _execute_arrow_stream_append(
+            request=request,
+            strategy_name=self.strategy_name,
+            operation="storage_write",
+            cmd=cmd,
+            write_client=write_client,
+            log_fn=log_fn,
+            completion_prefix="BigQuery Storage Write stream",
+        )
 
 
 def select_bigquery_ingest_strategy(
@@ -388,3 +269,161 @@ def select_bigquery_ingest_strategy(
     if has_arrow_source and payload_bytes is not None and 0 <= payload_bytes < threshold_bytes:
         return DirectArrowUploadStrategy()
     return GcsLoadJobStrategy()
+
+
+def _validate_arrow_source(source: Any) -> None:
+    """Raise BackendApiException when source is not a supported PyArrow tabular container."""
+    if not isinstance(source, (pa.Table, pa.RecordBatchReader, pa.RecordBatch)):
+        raise BackendApiException(f"Unsupported Arrow source type: {type(source)}")
+
+
+def _validate_arrow_write_disposition(write_disposition: str, strategy_name: str) -> None:
+    """Raise BackendApiException when an Arrow Storage Write strategy receives a non-append write_disposition."""
+    if write_disposition != bigquery.WriteDisposition.WRITE_APPEND:
+        raise BackendApiException(
+            f"{strategy_name} only supports WRITE_APPEND write_disposition, got {write_disposition}"
+        )
+
+
+def _iter_arrow_batches(source: Any) -> tuple[pa.Schema, Iterator[pa.RecordBatch]]:
+    """Return the Arrow schema and an iterator of RecordBatches for source."""
+    if isinstance(source, pa.Table):
+        return source.schema, iter(source.to_batches())
+    if isinstance(source, pa.RecordBatchReader):
+        return source.schema, iter(source)
+    if isinstance(source, pa.RecordBatch):
+        return source.schema, iter((source,))
+    raise BackendApiException(f"Unsupported Arrow source type: {type(source)}")
+
+
+def _encode_arrow_ipc_stream(source: Any) -> tuple[bytes, int]:
+    """Serialize a PyArrow Table, RecordBatchReader, or RecordBatch into Arrow IPC stream bytes and row count."""
+    raw_schema, batches = _iter_arrow_batches(source)
+    has_dictionary = any(pa.types.is_dictionary(field.type) for field in raw_schema)
+    schema = (
+        pa.schema(
+            [
+                field.with_type(field.type.value_type) if pa.types.is_dictionary(field.type) else field
+                for field in raw_schema
+            ]
+        )
+        if has_dictionary
+        else raw_schema
+    )
+    safe_limit = _MAX_APPEND_ROWS_BATCH_BYTES - _APPEND_ROWS_FRAME_HEADROOM_BYTES
+    sink = pa.BufferOutputStream()
+    total_rows = 0
+    with pa.ipc.new_stream(sink, schema) as writer:
+        for raw_batch in batches:
+            if raw_batch.num_rows == 0:
+                continue
+            batch = raw_batch.cast(schema) if has_dictionary else raw_batch
+            total_rows += int(batch.num_rows)
+            if batch.num_rows > 1 and batch.nbytes > safe_limit:
+                for sub_batch in _split_oversized_arrow_batch(batch, schema):
+                    writer.write_batch(sub_batch)
+            else:
+                writer.write_batch(batch)
+    if total_rows == 0:
+        return b"", 0
+    return sink.getvalue().to_pybytes(), total_rows
+
+
+def _split_oversized_arrow_batch(batch: pa.RecordBatch, schema: pa.Schema) -> list[pa.RecordBatch]:
+    """Split a large RecordBatch into slices safely below the 9 MiB Storage Write gRPC frame cap."""
+    safe_limit = _MAX_APPEND_ROWS_BATCH_BYTES - _APPEND_ROWS_FRAME_HEADROOM_BYTES
+    chunk_rows = max(1, (batch.num_rows * safe_limit) // max(1, int(batch.nbytes)))
+    chunks: list[pa.RecordBatch] = []
+    offset = 0
+    while offset < batch.num_rows:
+        step = min(chunk_rows, batch.num_rows - offset)
+        candidate = batch.slice(offset, step)
+        while step > 1 and _serialized_batch_stream_size(candidate, schema) > _MAX_APPEND_ROWS_BATCH_BYTES:
+            step = max(1, step // 2)
+            candidate = batch.slice(offset, step)
+        chunks.append(candidate)
+        offset += step
+    return chunks
+
+
+def _serialized_batch_stream_size(batch: pa.RecordBatch, schema: pa.Schema) -> int:
+    """Return the serialized Arrow IPC stream byte size of a single RecordBatch."""
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        writer.write_batch(batch)
+    return int(sink.getvalue().size)
+
+
+def _execute_arrow_stream_append(
+    *,
+    request: BigQueryLoadRequest,
+    strategy_name: str,
+    operation: str,
+    cmd: str,
+    write_client: Any,
+    log_fn: Callable[..., None] | None,
+    completion_prefix: str,
+) -> BigQueryLoadResult:
+    """Encode Arrow IPC bytes and commit them atomically via SyncBigQueryClient.append_arrow(mode='pending')."""
+    ipc_bytes, row_count = _encode_arrow_ipc_stream(request.arrow_source)
+    if row_count == 0 or not ipc_bytes:
+        if log_fn is not None:
+            log_fn(f"{completion_prefix} skipped empty payload (0 rows)", detail=VVERBOSE)
+        return BigQueryLoadResult(
+            strategy_name=strategy_name,
+            destination=request.destination,
+            commands=(cmd,),
+            output_rows=0,
+            output_bytes=0,
+            stream_names=(),
+        )
+    output_bytes = len(ipc_bytes)
+    owns_client = write_client is None
+    client: Any = (
+        SyncBigQueryClient(
+            project_id=request.project,
+            labels=dict(request.labels) or None,
+            auth_options=build_gcp_auth_options(),
+        )
+        if owns_client
+        else write_client
+    )
+    try:
+        with traced_bigquery_job(operation, request.project) as bq_job:
+            try:
+                append_result = client.append_arrow(
+                    request.table_path,
+                    ipc_bytes,
+                    mode="pending",
+                )
+            except BackendApiException:
+                raise
+            except (BigQueryError, RuntimeError, OSError, ValueError) as exc:
+                raise BackendApiException(
+                    f"BigQuery Storage Write append_arrow failed on {request.table_path}: {exc}"
+                ) from exc
+            appended_rows = int(append_result.get("appended_rows", row_count))
+            stream_name = str(append_result.get("write_stream", "") or "")
+            record_bigquery_stream_metadata(
+                bq_job,
+                request.project,
+                stream_name,
+                appended_rows,
+                output_bytes,
+            )
+            if log_fn is not None:
+                log_fn(
+                    f"{completion_prefix} {stream_name} committed {appended_rows} rows",
+                    detail=VVERBOSE,
+                )
+            return BigQueryLoadResult(
+                strategy_name=strategy_name,
+                destination=request.destination,
+                commands=(cmd,),
+                output_rows=appended_rows,
+                output_bytes=output_bytes,
+                stream_names=(stream_name,) if stream_name else (),
+            )
+    finally:
+        if owns_client:
+            client.close()
