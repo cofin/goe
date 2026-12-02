@@ -1,12 +1,14 @@
----
-title: Change Log
-description: Append-only operational and structural change log for the GOE OKF knowledge bundle.
-updated_at: "2026-11-01T15:25:00Z"
----
-
 # Change Log
 
+- 2026-12-02 `sync`: Closed 0 task(s), recorded 25 commit(s), freed 0 claim(s), updated 1 file(s).
+
 This file records significant lifecycle operations, structural additions, and major evolutions to the GOE knowledge bundle.
+
+## 2026-12-02
+
+- **plan — Vertebra Platform Cutover and Standalone Packaging (`vertebra-platform-cutover`, 31 tasks)**:
+  - Authored [Vertebra Platform Cutover and Standalone Packaging](specs/vertebra-platform-cutover/spec.md) and 31 task worksheets (`t01`–`t31`) for `vertebra-core>=0.8.0`, `uv_build`, and `a-scie/jump` (`v1.13.0`).
+  - Covers `SyncObjectStore`, pure-Rust Oracle TTC + PL/SQL UDTs, MSSQL TDS, DuckDB 2.0, BigQuery Arrow, `GOE_QUEUE_*`, `shm://` `AsyncCacheStore`, and `AgentPlugin` MCP `2026-07-28`.
 
 ## 2026-11-01
 
@@ -77,7 +79,7 @@ This file records significant lifecycle operations, structural additions, and ma
 - **GOE Architecture Redesign Research and Master PRDs 5–10 (`goe-architecture-redesign`)**:
   - Executed parallel primary-source `/flow research` across `src/goe/` (`74,758` LOC across `~200` files), `sql/`, `templates/conf/`, `tools/`, `pyproject.toml`, `duckdb==2.0.0`, signed community `cofin/duckdb-oracle` `v0.3.1`, `sqlspec==0.68.0`, `sqlglot==30.24.0`, and `cofin/vertebra` (`df36a30`).
   - Resolved the redesign decisions: replace the `QUERY_IMPORT` engine behind a differential parity suite, replace `litestar-queues` with a GOE-owned durable job queue (Oracle repository tables with a SQLite fallback), run the Listener on Vertebra behind a release gate, and remove the Sqoop transport, MapRFS scheme, and Teradata frontend.
-  - Created Master PRDs 5–10 under `specs/` with 26 child chapter `spec.md` plans and 88 executable task worksheets (`tasks/*.md`), and promoted the research into them: [redesign dossier](research/goe-architecture-redesign.md), [module blueprint](research/module-by-module-redesign.md), [SQLSpec, SQLGlot, and caching](research/sqlspec-sqlglot-and-caching-architecture.md), [DuckDB 2.0 data plane](research/duckdb2-arrow-and-storage-dataplane.md), and [Vertebra runtime evaluation](research/vertebra-and-runtime-evaluation.md); registered them in [Specifications Registry](specs/index.md) and [Research Registry](research/index.md).
+  - Created Master PRDs 5–10 under `specs/` with 26 child chapter `spec.md` plans and 88 executable task worksheets (`tasks/*.md`), and promoted the research into them (`goe-architecture-redesign.md`, `module-by-module-redesign.md`, `sqlspec-sqlglot-and-caching-architecture.md`, `duckdb2-arrow-and-storage-dataplane.md`, and `vertebra-and-runtime-evaluation.md`); registered them in [Specifications Registry](specs/index.md) and [Research Registry](research/index.md).
 
 ## 2026-10-12
 

@@ -1,21 +1,23 @@
 ---
 type: gotcha
 title: Runtime, Driver & Adapter Gotchas
-description: Verified footguns across msgspec typing, SQLGlot AST rendering, Oracle pooling, DuckDB 2.0 secrets, Litestar DI, and MCP streams.
+description: Verified footguns and runtime caveats across msgspec typing, SQLGlot AST rendering, pure-Rust Oracle/MSSQL/BigQuery/DuckDB/storage drivers, Vertebra Listener SHM caching, and standalone scie packaging.
 status: stable
 tags:
   - gotchas
   - oracle
   - bigquery
   - duckdb
-  - litestar
+  - vertebra
+  - listener
+  - packaging
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.30.1
+  at: "2026-12-02T22:51:00Z"
 verified:
-  - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+  - by: agent:vertebra-platform-cutover
+    at: "2026-12-02T22:51:00Z"
+    commit: f7726ae
 sources:
   - id: goe-typing
     resource: src/goe/typing.py::FrozenBaseStruct
@@ -25,24 +27,33 @@ sources:
     title: Custom Oracle Dialect and BigQuery DDL Builder
   - id: ora-registry
     resource: src/goe/persistence/registry.py::OracleDatabaseRegistry
-    title: Oracle Database Registry Proxy User Formatting
-  - id: listener-app
-    resource: src/goe/listener/app.py::create_app
-    title: Litestar Dependency Injection Wiring
+    title: Oracle Database Registry Rust TTC Default and Fallback
+  - id: listener-cache
+    resource: src/goe/listener/cache.py::ListenerCache
+    title: Shared-Memory ListenerCache with Chunking and Singleflight
+  - id: listener-store
+    resource: src/goe/listener/jobs/store.py::GOEOracleQueueStore
+    title: Oracle Durable Queue Store on GOE_QUEUE_* Tables
+  - id: duckdb-engine
+    resource: src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
+    title: Vertebra Embedded DuckDB 2.0 Engine
+  - id: build-scie
+    resource: tools/build_scie.py::build_scie
+    title: Standalone scie-jump Executable Builder
 ---
 
 # Runtime, Driver & Adapter Gotchas
 
 <!-- truth: start -->
-- **`FrozenBaseStruct` + strict `mypy`**: Subclasses of `FrozenBaseStruct` (`src/goe/typing.py`) must explicitly repeat `frozen=True` in the class header (`class MySpec(FrozenBaseStruct, frozen=True):`) so mypy's `msgspec` plugin recognizes the subclass as frozen.[^goe-typing]
+- **`FrozenBaseStruct` + strict `mypy`**: Subclasses of `FrozenBaseStruct` (`src/goe/typing.py`) must repeat `frozen=True` in the class header (`class MySpec(FrozenBaseStruct, frozen=True):`) so mypy's `msgspec` plugin recognizes the subclass as frozen.[^goe-typing]
 - **`sqlglot` BigQuery `CREATE TABLE ... OPTIONS(...)`**: Attaching `exp.Properties` directly via `exp.Create(..., properties=...)` causes `sqlglot`'s BigQuery generator to emit invalid double-wrapped `OPTIONS (OPTIONS (...))`; build BigQuery DDL via `DialectSqlEngine` (`src/goe/offload/sql_ast/dialect_engine.py`).[^dialect-engine]
-- **Oracle Proxy Authentication (`user[schema]`)**: Passing `user="app_user[target_schema]"` when `OracleConnectionSettings.oracle_adm_Proxy_user` is already set causes `ORA-01017` double-bracketing; `OracleDatabaseRegistry` formats proxy credentials in a single place.[^ora-registry]
-- **`sqlspec` SQLCommenter Formatting**: `sqlspec.core.sqlcommenter.generate_comment(attrs)` returns raw `key='value'` pairs without `/* ... */` delimiters; always wrap with `format_sqlcommenter()` in `src/goe/observability/db.py`.
-- **Litestar DI Signature Inspection in Tests**: Patching `goe.listener.app.get_job_store` with `unittest.mock.MagicMock` breaks Litestar's `ParsedSignature.from_fn` because `MagicMock` exposes `*args, **kwargs`; patch `goe.listener.app._default_job_store` or pass `job_store=` into `create_app(job_store=...)` instead.[^listener-app]
-- **MCP `run_stdio_async` Stream Contract**: `litestar_mcp` `run_stdio_async` requires `anyio.abc.ByteReceiveStream` (`receive(max_bytes=65536)`) and `ByteSendStream` (`send(bytes)`), not `MemoryObjectReceiveStream` (whose `receive()` accepts 0 positional arguments).
+- **Oracle Proxy Authentication & Thick Mode Fallback**: `OracleDatabaseRegistry` defaults to pure-Rust Vertebra Oracle TTC pools (`vertebra.extensions.sqlspec.adapters.oracle`) and falls back to `python-oracledb` strictly when `thick_mode=True` or `connect_proxy` is configured. Never pre-bracket `user="app_user[target_schema]"` when `oracle_adm_proxy_user` is already set; `OracleDatabaseRegistry` formats proxy credentials in one place.[^ora-registry]
+- **`vertebra._duckdb` Exception Type & Arrow Staging**: `vertebra._duckdb` exports `SyncDuckDBClient` and `SyncDuckDBCursor` but not `DuckDBClientError`; `DuckDBEngine` binds `DuckDBClientError` to `vertebra.db.DatabaseError` and cleans up temporary Arrow staging tables (`DROP TABLE`) after `load_from_arrow`.[^duckdb-engine]
+- **`AsyncCacheStore` SHM Chunking & `SyncObjectStore` Slots**: `shm://` entries have a small byte ceiling, so `ListenerCache` chunks payloads over 768 bytes with namespace generation counters and falls back to `memory://`.[^listener-cache] `SyncObjectStore` uses `__slots__`; unit tests should use `from_local(tmp_path)` or `from_memory()` instead of patching live methods.
+- **Standalone `scie` Binary Extras**: `tools/build_scie.py` defaults to binary-wheel extras (`mssql`, `otel`, `snowflake`) under `--only-binary=:all:`. The `hadoop` extra (`hdfs`, `pure-sasl`, `krb5`) requires source distributions and Kerberos headers (`krb5-config`), so Hadoop hosts should install `goe-framework[hadoop]` into a system Python environment.[^build-scie]
 <!-- truth: end -->
 
-## Detailed Gotcha Reference
+## Detailed Gotcha & Limitation Reference
 
 ### Typing, CLI & Configuration
 - **`FrozenBaseStruct` Subclassing**: `msgspec` inherits `gc=False` and `kw_only=True` at runtime, but strict `mypy` requires `class Model(FrozenBaseStruct, frozen=True):` on every concrete subclass.[^goe-typing]
@@ -53,13 +64,18 @@ sources:
 ### Oracle, SQLSpec & SQLGlot
 - **Oracle->BigQuery Direct `sqlglot.transpile` Is Unsafe**: Direct `sqlglot.transpile(sql, read="oracle", write="bigquery")` maps `NUMBER(38,0)` to `NUMERIC` (overflowing 29-digit values that require `BIGNUMERIC`), `TIMESTAMP(9)` to `DATETIME`, and `FF9` to invalid `PARSE_TIMESTAMP` masks. Always route type mapping through `ColumnSpec` / `TYPE_REGISTRY` and SQL generation through `DialectSqlEngine`.[^dialect-engine]
 - **Oracle `V$SESSION.CLIENT_INFO` 64-Byte Limit**: `DBMS_APPLICATION_INFO.SET_CLIENT_INFO` truncates beyond 64 bytes; W3C `traceparent` strings (`00-<32hex>-<16hex>-<2hex>`, 55 bytes) fit within `CLIENT_INFO` and are applied by `OracleDatabaseRegistry` on checkout.[^ora-registry]
+- **`sqlspec` SQLCommenter Formatting**: `sqlspec.core.sqlcommenter.generate_comment(attrs)` returns raw `key='value'` pairs without `/* ... */` delimiters; always wrap with `format_sqlcommenter()` in `src/goe/observability/db.py`.
 
 ### DuckDB 2.0, Cloud Storage & Listener
-- **DuckDB Optional `httpfs` Loading**: When `cloud_secret is None` (local filesystem staging), `DuckDBEngine` skips `LOAD httpfs` unless an `httpfs`-backed URI (`gs://`, `s3://`, `abfss://`) is targeted, allowing offline unit tests to run without pre-installed network extensions.
-- **GCS `gcsfs` Anonymous Fallback**: Passing `token=None` to `gcsfs` silently falls back to anonymous access; always pass credentials resolved via `resolve_gcp_credentials()` (`src/goe/config/gcp_credentials.py`).
-- **Cooperative Cancellation & Active-Table Uniqueness**: `GOE_LISTENER_JOBS_ACTIVE_TBL_UQ` prevents enqueueing a new job for a table while a prior job is active; `DurableJobWorker` must unwind its thread via `_CooperativeCancelSink` and call `mark_cancelled()` before the table lock and unique index are released.
+- **DuckDB Optional `httpfs` Loading**: When `cloud_secret is None` (local filesystem staging), `DuckDBEngine` skips `LOAD httpfs` unless an `httpfs`-backed URI (`gs://`, `s3://`, `abfss://`) is targeted, allowing offline unit tests to run without pre-installed network extensions.[^duckdb-engine]
+- **GCS Credentials via `SyncGcpTokenCache`**: Always pass auth options resolved through `build_gcp_auth_options()` / `build_gcp_token_cache()` (`src/goe/config/gcp_credentials.py`) to `SyncObjectStore`, `SyncBigQueryClient`, and `SyncGcsBearerSecretProvider` so keyless ADC and service-account impersonation behave consistently across storage, DuckDB, and BigQuery.
+- **Cooperative Cancellation & Active-Table Uniqueness**: `GOE_QUEUE_UNIQUE_KEYS` prevents enqueueing a second active job for the same `OWNER.TABLE` while a prior job is active; `GOEWorkerRunner` unwinds its offload thread cooperatively via cancellation callbacks and clears the unique key only when the job reaches a terminal state (`completed`, `failed`, `cancelled`, `dead_letter`).[^listener-store]
+- **Live Wire-Protocol Integration Scope**: Unit tests exercise `GOEOracleQueueStore`, `OracleRepositoryService` anonymous PL/SQL UDT blocks, `SyncBigQueryClient` Storage Write API pending commits, and `MSSQLSyncConfig` / Entra `FEDAUTH` through in-memory doubles and contract tests; live wire-protocol validation against Oracle Free, BigQuery, and SQL Server/Synapse runs in integration CI suites when database credentials are configured.
 
 [^goe-typing]: `src/goe/typing.py::FrozenBaseStruct` — Base `msgspec.Struct` classes with `gc=False` and `kw_only=True`.
 [^dialect-engine]: `src/goe/offload/sql_ast/dialect_engine.py::GOEOracleDialect` — Custom Oracle SQLGlot dialect and multi-backend SQL builder.
 [^ora-registry]: `src/goe/persistence/registry.py::OracleDatabaseRegistry` — Pooled SQLSpec Oracle connection registry.
-[^listener-app]: `src/goe/listener/app.py::create_app` — Litestar ASGI application factory and DI providers.
+[^listener-cache]: `src/goe/listener/cache.py::ListenerCache` — Cross-worker SHM cache with chunking, generation counters, and singleflight.
+[^listener-store]: `src/goe/listener/jobs/store.py::GOEOracleQueueStore` — Oracle durable job queue store backed by `GOE_QUEUE_*` tables.
+[^duckdb-engine]: `src/goe/offload/transport/duckdb/engine.py::DuckDBEngine` — Embedded DuckDB 2.0 engine built on `vertebra._duckdb.SyncDuckDBClient`.
+[^build-scie]: `tools/build_scie.py::build_scie` — Standalone `a-scie/jump` executable bundler.

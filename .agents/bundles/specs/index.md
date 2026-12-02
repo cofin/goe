@@ -106,3 +106,5 @@ All previous flows have completed full verification and code review gates and ha
   - *Synthesized into*: [Patterns](../knowledge/patterns/index.md), [Workflow](../knowledge/workflow.md), [Listener](../knowledge/listener/index.md).
 - **SPDX Copyright & License Header Migration (`spdx_copyright_migration_20260826`)**:
   - Chapters 1–4: Standardized all codebase copyright/license headers to 2-line SPDX headers with Ruff `CPY001` continuous lint enforcement.
+
+- [Vertebra Platform Cutover and Standalone Packaging](vertebra-platform-cutover/spec.md) (`completed`)

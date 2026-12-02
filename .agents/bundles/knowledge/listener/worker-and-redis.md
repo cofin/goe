@@ -1,7 +1,7 @@
 ---
 type: concept
-title: Listener Durable Job Queue & Bounded Caching
-description: Oracle-backed SQLSpec durable job queue (GOE_LISTENER_JOBS with SKIP LOCKED and cooperative CANCEL_REQUESTED cancellation), DurableJobWorker, cluster node heartbeats, and bounded LRU + singleflight ListenerCache.
+title: Listener Durable Job Queue & Shared-Memory Caching
+description: Schema-qualified Oracle GOE_QUEUE_* durable job queue with Vertebra QueuePlugin and GOEWorkerRunner, cooperative cancellation, cluster heartbeats, and shm:// AsyncCacheStore ListenerCache.
 status: stable
 tags:
   - reference
@@ -10,59 +10,66 @@ tags:
   - workers
   - jobs
   - oracle
+  - vertebra
   - sqlspec
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.30.1
+  at: "2026-12-02T22:25:00Z"
 verified:
-  - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+  - by: agent:bb-executor
+    at: "2026-12-02T22:25:00Z"
+    commit: 930a484
 sources:
   - id: job-store
-    resource: src/goe/listener/jobs/store.py::OracleJobStore
-    title: Oracle-Backed Durable Job Queue Store
+    resource: src/goe/listener/jobs/store.py::create_job_store
+    title: Schema-Qualified Oracle Queue Store and GOEQueueBackend
   - id: job-worker
-    resource: src/goe/listener/jobs/worker.py::DurableJobWorker
-    title: Durable Job Worker and Cooperative Cancellation Sink
+    resource: src/goe/listener/jobs/worker.py::GOEWorkerRunner
+    title: Vertebra QueuePlugin, GOEWorkerRunner, and Cooperative Cancellation
   - id: listener-cache
     resource: src/goe/listener/cache.py::ListenerCache
-    title: Bounded LRU and Singleflight Listener Cache
+    title: Shared-Memory AsyncCacheStore Listener Cache and Invalidation Sink
 ---
 
-# Listener Durable Job Queue & Bounded Caching
+# Listener Durable Job Queue & Shared-Memory Caching
 
 <!-- truth: start -->
-- `OracleJobStore` (`src/goe/listener/jobs/store.py`) persists Listener jobs in `GOE_LISTENER_JOBS` and worker heartbeats in `GOE_LISTENER_ENDPOINTS` via `OracleDatabaseRegistry.for_options(config)`, claiming jobs with `SELECT ... FOR UPDATE SKIP LOCKED` + `cursor.fetchmany(limit)`.[^job-store]
-- `DurableJobWorker` (`src/goe/listener/jobs/worker.py`) executes `OrchestrationRunner` in `asyncio.to_thread` with `_CooperativeCancelSink`, unwinding on `CANCEL_REQUESTED` before `mark_cancelled()` releases `GOE_LISTENER_JOBS_ACTIVE_TBL_UQ`.[^job-worker]
-- `ListenerCache` (`src/goe/listener/cache.py`) provides bounded LRU + TTL + singleflight coalescing (`max_entries=1024`) with event-driven invalidation via `ListenerCacheSink`.[^listener-cache]
+- `GOEOracleQueueStore` and `GOEAsyncOracleQueueStore` (`src/goe/listener/jobs/store.py`) persist jobs in `&REPO_USER..GOE_QUEUE_JOBS`, leases in `GOE_QUEUE_LEASES`, table reservations in `GOE_QUEUE_UNIQUE_KEYS`, and node heartbeats in `GOE_LISTENER_ENDPOINTS`.[^job-store]
+- `GOEQueueBackend`, `QueuePlugin`, and `GOEWorkerRunner` (`src/goe/listener/jobs/worker.py`) execute `goe.execute_command` with `consumer_group="goe-workers"`, `stream_prefix="goe:queue"`, single-round-trip `RETURNING CANCEL_REQUESTED` lease renewal, and `LameDuckController` `release_job` drain.[^job-worker]
+- `ListenerCache` (`src/goe/listener/cache.py`) wraps `vertebra.cache.AsyncCacheStore` and `SyncCacheStore` on `shm://goe-listener-cache` (with `memory://`, `valkey://`, and `redis://` support), namespace generation counters, singleflight loading, and `ListenerCacheSink`.[^listener-cache]
 <!-- truth: end -->
 
-The Listener uses an Oracle-backed durable `sqlspec` job queue (`src/goe/listener/jobs/{models,store,worker}.py` and `src/goe/listener/jobs/sql/job_queue.sql`) and a bounded LRU + singleflight in-process cache (`ListenerCache` and `ListenerCacheSink` in `src/goe/listener/cache.py`). Neither `litestar-queues`, SQLite, nor external Redis infrastructure is used.
+The GOE Listener persists durable background jobs in schema-qualified Oracle `GOE_QUEUE_*` tables through Vertebra `QueuePlugin` and `GOEWorkerRunner`. Cross-process response caching runs on `vertebra.cache.AsyncCacheStore` (`shm://goe-listener-cache` by default) without requiring external Redis infrastructure.
 
 ## Oracle Durable Job Queue (`src/goe/listener/jobs/`)
 
 - **Domain Models (`src/goe/listener/jobs/models.py`)**:
-  - `JobStatus`: `StrEnum` (`PENDING`, `CLAIMED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `DEAD_LETTER`).
-  - `JobRecord(FrozenBaseStruct)`: Durable job row (`job_id`, `execution_id`, `table_key`, `status`, `payload_json`, `attempt`, `max_attempts`, `created_at`, `updated_at`, `worker_id`, `claimed_at`, `lease_expires_at`, `started_at`, `finished_at`, `error_message`, `cancel_requested`).
-  - `EndpointHeartbeat(FrozenBaseStruct)`: Active Listener node heartbeat (`endpoint_id`, `listener_group_id`, `host_url`, `worker_role`, `updated_at`, `expires_at`, `version`).
-  - `DuplicateActiveTableJobError` (`HTTP 409 Conflict`) and `JobCancelledError`.
+  - `JobState`: `StrEnum` exposing `PENDING`, `CLAIMED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED`, and `DEAD_LETTER`. Database `GOE_QUEUE_JOBS.STATUS` values (`ready`, `claimed`, `completed`, `failed`, `cancelled`, `dead_letter`, `expired`) map onto `JobState`.
+  - `JobRecord(FrozenBaseStruct)`: Immutable job snapshot (`job_id`, `execution_id`, `table_key`, `status`, `payload_json`, `attempt`, `max_attempts`, `worker_id`, `claimed_at`, `lease_expires_at`, `started_at`, `finished_at`, `error_message`, `cancel_requested`, `created_at`, `updated_at`).
+  - `NodeHeartbeat(FrozenBaseStruct)`: Active Listener or worker node heartbeat (`endpoint_id`, `listener_group_id`, `host_url`, `worker_role`, `updated_at`, `expires_at`, `version`).
+  - `DuplicateActiveTableJobError` (`HTTP 409 Conflict` in `store.py`), `LeaseRenewalResult(renewed, cancel_requested)`, and `JobCancelledError`.
 - **Repository DDL (`src/goe/persistence/oracle/ddl/sql/create_offload_repo_24.sql`) & Named SQL (`src/goe/listener/jobs/sql/job_queue.sql`)**:
-  - Defines `GOE_LISTENER_JOBS` (including `CANCEL_REQUESTED NUMBER(1) DEFAULT 0 NOT NULL` and active-table function-based unique index `GOE_LISTENER_JOBS_ACTIVE_TBL_UQ` on `CASE WHEN STATUS IN ('PENDING', 'CLAIMED', 'RUNNING') THEN TABLE_KEY END`) and `GOE_LISTENER_ENDPOINTS`.
-- **`OracleJobStore` & `create_job_store` (`src/goe/listener/jobs/store.py`)**:
-  - `create_job_store` resolves an Oracle connection factory from `OracleDatabaseRegistry.for_options(OrchestrationConfig.as_defaults(do_not_connect=True))` and constructs `OracleJobStore`.
-  - `OracleJobStore.claim_next`: Uses `SELECT ... FROM GOE_LISTENER_JOBS WHERE STATUS = 'PENDING' AND CANCEL_REQUESTED = 0 ORDER BY CREATED_AT ASC FOR UPDATE SKIP LOCKED` with `cursor.fetchmany(limit)` to claim jobs across multi-node Listener clusters without blocking concurrent workers. Maps `ORA-00001` on `GOE_LISTENER_JOBS_ACTIVE_TBL_UQ` to `DuplicateActiveTableJobError` (`HTTP 409 Conflict`).
-  - `OracleJobStore.cancel_job` & `mark_cancelled`: `cancel_job(execution_id)` transitions `PENDING`/`CLAIMED` jobs directly to `STATUS = 'CANCELLED'` (`CANCEL_REQUESTED = 1`) and marks `RUNNING` jobs with `CANCEL_REQUESTED = 1` for cooperative worker termination. `reap_expired_leases` transitions expired leases with `CANCEL_REQUESTED = 1` to `CANCELLED` before re-queuing remaining expired leases to `PENDING` or `DEAD_LETTER`.
-- **`DurableJobWorker` & `_CooperativeCancelSink` (`src/goe/listener/jobs/worker.py`)**:
-  - Claims pending jobs, transitions `CLAIMED -> RUNNING`, spawns a background lease renewal thread, restores W3C trace context (`extract_trace_context`), and executes `orchestrate.offload` with `_CooperativeCancelSink` injected at the front of `sinks`.
-  - At every `on_command_start` and `on_step_start` boundary, `_CooperativeCancelSink` checks `store.get_job_by_execution_id(record.execution_id).cancel_requested`; when set, it raises `JobCancelledError`, allowing `orchestrate.offload` to unwind its `with orchestration_lock_for_table(...):` context manager cleanly before `DurableJobWorker` calls `store.mark_cancelled(...)`.
-  - Runs embedded inside the Listener ASGI lifespan or standalone via `goe listener start --worker-only`.
+  - Defines four schema-qualified tables under `&REPO_USER.` (validated via `validate_oracle_identifier`, default `GOE_REPO`): `GOE_QUEUE_JOBS`, `GOE_QUEUE_LEASES`, `GOE_QUEUE_UNIQUE_KEYS`, and `GOE_LISTENER_ENDPOINTS`.
+  - `GOE_QUEUE_JOBS` stores `BLOB` payloads, epoch-millisecond timestamps (`SCHEDULED_AT_MS`, `LEASE_UNTIL_MS`, `HEARTBEAT_AT_MS`, `CREATED_AT_MS`, `UPDATED_AT_MS`, `COMPLETED_AT_MS`), `CANCEL_REQUESTED NUMBER(1) DEFAULT 0 NOT NULL`, and four operational indexes (`GOE_QUEUE_JOBS_CLAIM_IX`, `GOE_QUEUE_JOBS_STALE_IX`, `GOE_QUEUE_JOBS_TERMINAL_IX`, `GOE_QUEUE_JOBS_CREATED_IX`).
+  - `GOE_QUEUE_UNIQUE_KEYS` enforces per-table active exclusivity via atomic `MERGE INTO` reservations (`reserve_identity`), and `GOE_QUEUE_LEASES` coordinates distributed leader leases.
+- **Stores & Vertebra Backend (`src/goe/listener/jobs/store.py`)**:
+  - `create_job_store()` and `create_async_job_store()` resolve `OracleDatabaseRegistry` and `ora_repo_user` to build `GOEOracleQueueStore` (`SyncQueueStore` + `JobStoreProtocol`, aliased as `OracleJobStore`) and `GOEAsyncOracleQueueStore` (`AsyncQueueStore`). `GOEQueueBackend` adapts either store to Vertebra `QueueBackend`.[^job-store]
+  - **Claiming & Exclusivity**: `claim` and `claim_batch` run `SELECT ... FROM <repo_user>.GOE_QUEUE_JOBS ... FOR UPDATE SKIP LOCKED` with `arraysize` and `prefetchrows` set to `limit` plus `cursor.fetchmany(limit)`. `reserve_identity` maps conflicts in `GOE_QUEUE_UNIQUE_KEYS` to `DuplicateActiveTableJobError` (`HTTP 409`).
+  - **Lease Renewal, Drain & Cancellation**: `renew_lease` runs `UPDATE ... RETURNING CANCEL_REQUESTED INTO :out_cancel_requested` in one round trip and returns `LeaseRenewalResult`. `release_job` returns active `claimed` rows to `ready` during `SIGTERM` drain without incrementing `ATTEMPT`. `cancel_job` transitions `ready` rows straight to `cancelled` and sets `CANCEL_REQUESTED = 1` on `claimed` rows, while `reap_expired_leases` cancels flagged expired rows, requeues remaining attempts, and dead-letters exhausted jobs.
+- **`QueuePlugin`, `GOEWorkerRunner` & Cooperative Cancellation (`src/goe/listener/jobs/worker.py`)**:
+  - `build_queue_config` configures `backend_url="oracle://goe"`, `default_lane="io"`, `consumer_group="goe-workers"`, and `stream_prefix="goe:queue"`. `build_queue_plugin` wraps `GOECommandQueueBackend` (bridging `"default"` and `"io"` lanes) and registers the `goe.execute_command` task on `QueueService`.[^job-worker]
+  - `GOEWorkerRunner` (subclassing Vertebra `WorkerRunner`) and `DurableJobWorker` integrate with `LameDuckController`, `ZPagesRegistry`, and optional `HealthProbeServer` (`--health-port`). On `SIGTERM`, `handle_sigterm` enters lame-duck mode and calls `release_job` for interrupted claims.
+  - Each claimed job runs `OrchestrationRunner` in `asyncio.to_thread` with `_CooperativeCancelSink` and `ListenerCacheSink` attached while an async task calls `renew_lease`. When `CANCEL_REQUESTED` or drain fires, `_CooperativeCancelSink` raises `JobCancelledError` or `_WorkerDrainError` so table locks unwind before `mark_job_cancelled` or `release_job` updates Oracle.
+  - Workers launch co-located via `goe listener start --with-workers` (`vtb run ... --with-workers`) or standalone via `goe listener worker` (`vtb run goe.listener.app:create_app --worker-only --queues <names> --concurrency <N>`).
 
-## Bounded LRU + Singleflight Cache (`src/goe/listener/cache.py`)
+## Shared-Memory Cache (`src/goe/listener/cache.py`)
 
-- **`ListenerCache`**: Thread-safe (`threading.RLock`) bounded LRU (`OrderedDict`, default `max_entries=512`) with monotonic TTL (`time.monotonic()`) and async singleflight stampede coalescing (`get_or_load(key, loader, ttl=...)` sharing an in-flight `asyncio.Task` across concurrent callers for the same cache key).
-- **`ListenerCacheSink`**: Implements `ExecutionSink` (`src/goe/orchestration/sinks.py`) so `on_command_start`, `on_step_start`, `on_step_end`, and `on_command_end` invalidate stale `executions:*`, `schemas:*`, and `tables:*` cache prefixes immediately on state transitions.
+- **`ListenerCache`**: Wraps `vertebra.cache.AsyncCacheStore` and a paired `SyncCacheStore` (`key_prefix="goe:listener:"`, default capacity `2048` entries, default TTL `60.0s`). It defaults to `shm://goe-listener-cache` (configurable via `OFFLOAD_LISTENER_CACHE_URL` to `shm://`, `memory://`, `valkey://`, or `redis://`) and falls back to `memory://` when POSIX shared memory is unavailable.[^listener-cache]
+- **Serialization & SHM Chunking**: Values serialize through `src/goe/serializers.py` (`msgspec`) inside `_CacheEnvelope` with safe rehydration for trusted `goe.*` `msgspec.Struct` types. Payloads over `768` bytes on `shm://` are chunked and reassembled automatically across indexed SHM entries.
+- **Namespace Generations & Singleflight**: `invalidate_prefix` and `invalidate_prefix_sync` delete matching keys and increment generation counters (`global`, `executions`, `schemas`, `schemas:<OWNER>`, `tables`, `tables:<OWNER>`, `tables:<OWNER>:<TABLE>`) so sibling HTTP workers reject stale reads immediately. `get_or_load` coalesces concurrent misses per worker through an `asyncio.Future` map.
+- **`ListenerCacheSink`**: Implements `ExecutionSink` (`src/goe/orchestration/sinks.py`) and calls `invalidate_prefix_sync` for `executions:`, `schemas:`, and `tables:` prefixes on `step_finished` and `command_finished` events.
+- **MCP Task Store (`src/goe/listener/mcp.py`)**: `build_mcp_task_store()` pairs `CacheMCPTaskStore` with a dedicated `AsyncCacheStore` on `shm://goe-mcp-tasks` (`OFFLOAD_LISTENER_MCP_TASK_CACHE_URL`, default TTL `3600s` via `OFFLOAD_LISTENER_MCP_TASK_TTL_SECONDS`) using the same `memory://` fallback and 768-byte SHM chunking.
 
-[^job-store]: `src/goe/listener/jobs/store.py::OracleJobStore` — Oracle-Backed Durable Job Queue Store.
-[^job-worker]: `src/goe/listener/jobs/worker.py::DurableJobWorker` — Durable Job Worker and Cooperative Cancellation Sink.
-[^listener-cache]: `src/goe/listener/cache.py::ListenerCache` — Bounded LRU and Singleflight Listener Cache.
+[^job-store]: `src/goe/listener/jobs/store.py::create_job_store` — Schema-qualified Oracle `GOE_QUEUE_*` queue store factory and `GOEQueueBackend`.
+[^job-worker]: `src/goe/listener/jobs/worker.py::GOEWorkerRunner` — Multi-lane Vertebra `WorkerRunner`, `QueuePlugin`, and cooperative cancellation sink.
+[^listener-cache]: `src/goe/listener/cache.py::ListenerCache` — Shared-memory `AsyncCacheStore` Listener cache and `ListenerCacheSink`.
