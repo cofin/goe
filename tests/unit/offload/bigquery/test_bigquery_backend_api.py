@@ -163,7 +163,10 @@ def test_bigquery_api_lazily_wires_sync_bigquery_client_for_arrow_ingest_and_clo
         "write_stream": "projects/bq-project/datasets/PROD_DS/tables/ORDERS/streams/s1",
     }
 
-    with patch.object(BackendBigQueryApi, "_get_bq_client", return_value=rest_client):
+    with (
+        patch.object(BackendBigQueryApi, "_get_bq_client", return_value=rest_client),
+        patch.object(BackendBigQueryApi, "_get_kms_client", return_value=MagicMock()),
+    ):
         api = BackendBigQueryApi(options, DBTYPE_BIGQUERY, messages, dry_run=False, do_not_connect=False)
 
     assert api._storage_client is None
@@ -177,10 +180,7 @@ def test_bigquery_api_lazily_wires_sync_bigquery_client_for_arrow_ingest_and_clo
         payload_bytes=64,
         write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
     )
-    fake_token_cache = SyncGcpTokenCache(
-        {"allow_ambient_adc": "true", "project_id": "bq-project"},
-        ["https://www.googleapis.com/auth/cloud-platform"],
-    )
+    fake_token_cache = MagicMock(spec=SyncGcpTokenCache)
     with (
         patch(
             "goe.offload.bigquery.bigquery_backend_api.build_gcp_auth_options",
