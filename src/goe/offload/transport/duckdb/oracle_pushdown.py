@@ -5,8 +5,9 @@
 
 import ctypes.util
 from collections.abc import Sequence
+from typing import Protocol
 
-import duckdb
+from vertebra._duckdb import SyncDuckDBClient
 
 from goe.offload.schema.column_spec import (
     ORACLE_TYPE_BFILE,
@@ -21,7 +22,6 @@ from goe.offload.schema.column_spec import (
     ORACLE_TYPE_TIMESTAMP_LOCAL_TZ,
     ORACLE_TYPE_TIMESTAMP_TZ,
     ORACLE_TYPE_XMLTYPE,
-    ColumnSpec,
 )
 from goe.offload.transport.duckdb.engine import (
     DuckDBEngine,
@@ -36,6 +36,7 @@ __all__ = [
     "MAX_ORACLE_EXTENSION_NUMBER_PRECISION",
     "MAX_ORACLE_EXTENSION_PRECISION_CAP",
     "ORACLE_EXTENSION_FALLBACK_TYPES",
+    "OracleColumnDescriptor",
     "OracleExtensionTransport",
     "OracleFallbackAssessment",
     "OraclePushdownPlan",
@@ -61,6 +62,20 @@ ORACLE_EXTENSION_FALLBACK_TYPES: frozenset[str] = frozenset(
     }
 )
 MAX_ORACLE_EXTENSION_NUMBER_PRECISION = 18
+
+
+class OracleColumnDescriptor(Protocol):
+    """Structural protocol for Oracle source columns inspected during pushdown eligibility checks."""
+
+    @property
+    def name(self) -> str:
+        """Column identifier."""
+        ...
+
+    @property
+    def data_type(self) -> str:
+        """Oracle data type name."""
+        ...
 
 
 class OracleFallbackAssessment(FrozenBaseStruct, frozen=True, kw_only=True):
@@ -93,7 +108,7 @@ class OracleExtensionTransport:
     @classmethod
     def assess_table_eligibility(
         cls,
-        columns: Sequence[ColumnSpec],
+        columns: Sequence[OracleColumnDescriptor],
         *,
         has_oci_library: bool | None = None,
     ) -> OracleFallbackAssessment:
@@ -124,7 +139,7 @@ class OracleExtensionTransport:
 
     def prepare_session(
         self,
-        conn: duckdb.DuckDBPyConnection,
+        client: SyncDuckDBClient,
         *,
         user: str | None,
         password: str | None,
@@ -132,8 +147,8 @@ class OracleExtensionTransport:
         wallet_path: str | None = None,
     ) -> None:
         """Attach the Oracle source secret and flush the duckdb-oracle metadata cache before extraction."""
-        attach_oracle(conn, user=user, password=password, dsn=dsn, wallet_path=wallet_path)
-        conn.execute("SELECT oracle_clear_cache();")
+        attach_oracle(client, user=user, password=password, dsn=dsn, wallet_path=wallet_path)
+        client.execute("SELECT oracle_clear_cache();")
 
     def build_oracle_query_relation_sql(self, plan: OraclePushdownPlan, batch_index: int) -> str:
         """Return the SELECT ... FROM oracle_query(...) SQL for one verified split batch."""

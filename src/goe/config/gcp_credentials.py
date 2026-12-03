@@ -15,6 +15,7 @@ from google.auth import compute_engine, external_account, external_account_autho
 from google.auth.credentials import Credentials
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
+from vertebra.storage import SyncGcpTokenCache
 
 from goe.exceptions import OffloadOptionError
 from goe.typing import FrozenBaseStruct
@@ -28,6 +29,8 @@ __all__ = (
     "DEFAULT_GCP_SCOPES",
     "IMPERSONATION_LIFETIME_SECONDS",
     "GcpCredentialBundle",
+    "build_gcp_auth_options",
+    "build_gcp_token_cache",
     "classify_credentials",
     "clear_gcp_credentials_cache",
     "credential_principal",
@@ -57,9 +60,72 @@ class GcpCredentialBundle(FrozenBaseStruct, frozen=True):
     using_service_account_key: bool
 
 
-_CacheKey = tuple[str | None, str | None, str | None, str | None, tuple[str, ...]]
+_CacheKey = tuple[str | None, str | None, str | None, str | None, str | None, tuple[str, ...]]
+_TokenCacheKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 _BUNDLE_CACHE: dict[_CacheKey, GcpCredentialBundle] = {}
+_AUTH_OPTIONS_CACHE: dict[_CacheKey, dict[str, str]] = {}
+_TOKEN_CACHE_REGISTRY: dict[_TokenCacheKey, SyncGcpTokenCache] = {}
 _BUNDLE_CACHE_LOCK = threading.Lock()
+
+
+def build_gcp_auth_options(
+    connection_options: object | None = None,
+    *,
+    scopes: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Build Vertebra Google Cloud auth options from GOE config and environment variables."""
+    target_scopes = tuple(scopes) if scopes else DEFAULT_GCP_SCOPES
+    explicit_project = _config_or_env(connection_options, "google_cloud_project", "GOOGLE_CLOUD_PROJECT")
+    fallback_project = _config_or_env(connection_options, "bigquery_dataset_project", "BIGQUERY_DATASET_PROJECT")
+    quota_project = _config_or_env(connection_options, "google_cloud_quota_project", "GOOGLE_CLOUD_QUOTA_PROJECT")
+    target_principal = _config_or_env(
+        connection_options, "google_impersonate_service_account", "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT"
+    )
+    app_creds = _config_or_env(connection_options, "google_application_credentials", "GOOGLE_APPLICATION_CREDENTIALS")
+    cache_key: _CacheKey = (
+        explicit_project,
+        fallback_project,
+        quota_project,
+        target_principal,
+        app_creds,
+        target_scopes,
+    )
+    with _BUNDLE_CACHE_LOCK:
+        cached = _AUTH_OPTIONS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        options = _build_auth_options(
+            explicit_project,
+            fallback_project,
+            quota_project,
+            target_principal,
+            app_creds,
+            target_scopes,
+        )
+        _AUTH_OPTIONS_CACHE[cache_key] = options
+        return dict(options)
+
+
+def build_gcp_token_cache(
+    connection_options: object | None = None,
+    *,
+    scopes: Sequence[str] | None = None,
+) -> SyncGcpTokenCache:
+    """Return a shared process-wide SyncGcpTokenCache keyed by resolved auth options and scopes."""
+    target_scopes = tuple(scopes) if scopes else DEFAULT_GCP_SCOPES
+    options = build_gcp_auth_options(connection_options, scopes=target_scopes)
+    cache_key: _TokenCacheKey = (tuple(sorted(options.items())), target_scopes)
+    with _BUNDLE_CACHE_LOCK:
+        token_cache = _TOKEN_CACHE_REGISTRY.get(cache_key)
+        if token_cache is None:
+            try:
+                token_cache = SyncGcpTokenCache(options, list(target_scopes), allow_ambient_adc=True)
+            except ValueError as exc:
+                if _is_impersonation_config_error(exc):
+                    raise OffloadOptionError(str(exc)) from exc
+                raise
+            _TOKEN_CACHE_REGISTRY[cache_key] = token_cache
+    return token_cache
 
 
 def resolve_gcp_credentials(config: object | None = None, scopes: Sequence[str] | None = None) -> GcpCredentialBundle:
@@ -71,7 +137,15 @@ def resolve_gcp_credentials(config: object | None = None, scopes: Sequence[str] 
     target_principal = _config_or_env(
         config, "google_impersonate_service_account", "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT"
     )
-    cache_key: _CacheKey = (explicit_project, fallback_project, quota_project, target_principal, target_scopes)
+    app_creds = _config_or_env(config, "google_application_credentials", "GOOGLE_APPLICATION_CREDENTIALS")
+    cache_key: _CacheKey = (
+        explicit_project,
+        fallback_project,
+        quota_project,
+        target_principal,
+        app_creds,
+        target_scopes,
+    )
     with _BUNDLE_CACHE_LOCK:
         bundle = _BUNDLE_CACHE.get(cache_key)
         if bundle is None:
@@ -88,9 +162,11 @@ def resolve_gcloud_impersonation_principal(config: object | None = None) -> str 
 
 
 def clear_gcp_credentials_cache() -> None:
-    """Drop every cached credential bundle; unit tests call this to isolate ADC/environment patches."""
+    """Drop every cached credential bundle, auth options mapping, and token cache."""
     with _BUNDLE_CACHE_LOCK:
         _BUNDLE_CACHE.clear()
+        _AUTH_OPTIONS_CACHE.clear()
+        _TOKEN_CACHE_REGISTRY.clear()
 
 
 def classify_credentials(credentials: Credentials) -> str:
@@ -164,6 +240,75 @@ def _build_bundle(
         impersonated_principal=target_principal,
         credential_type=CREDENTIAL_TYPE_IMPERSONATED,
         using_service_account_key=using_key,
+    )
+
+
+def _build_auth_options(
+    explicit_project: str | None,
+    fallback_project: str | None,
+    quota_project: str | None,
+    target_principal: str | None,
+    app_creds: str | None,
+    target_scopes: tuple[str, ...],
+) -> dict[str, str]:
+    options: dict[str, str] = {"allow_ambient_adc": "true"}
+    if app_creds:
+        options["application_credentials_path"] = app_creds
+    if quota_project:
+        options["quota_project_id"] = quota_project
+    if target_scopes:
+        options["scopes"] = ",".join(target_scopes)
+    adc_project, effective_target_principal = _probe_token_cache_metadata(
+        options,
+        explicit_project=explicit_project,
+        target_principal=target_principal,
+        target_scopes=target_scopes,
+    )
+    project = explicit_project or adc_project or fallback_project
+    if effective_target_principal:
+        options["target_service_account"] = effective_target_principal
+    if project:
+        options["project_id"] = project
+    return options
+
+
+def _probe_token_cache_metadata(
+    base_options: dict[str, str],
+    *,
+    explicit_project: str | None,
+    target_principal: str | None,
+    target_scopes: tuple[str, ...],
+) -> tuple[str | None, str | None]:
+    if explicit_project is not None and target_principal is None:
+        return None, None
+    try:
+        base_cache = SyncGcpTokenCache(base_options, list(target_scopes), allow_ambient_adc=True)
+    except ValueError as exc:
+        if _is_impersonation_config_error(exc):
+            raise OffloadOptionError(str(exc)) from exc
+        return None, target_principal
+    resolved_project = base_cache.project_id or None
+    existing_target = base_cache.target_service_account
+    effective_target_principal = target_principal
+    if target_principal:
+        if existing_target:
+            if existing_target != target_principal:
+                raise OffloadOptionError(
+                    f"ADC credentials are already impersonating {existing_target}, which conflicts with "
+                    f"GOOGLE_IMPERSONATE_SERVICE_ACCOUNT={target_principal}"
+                )
+            effective_target_principal = None
+        elif base_cache.has_service_account_key and base_cache.service_account_email == target_principal:
+            raise OffloadOptionError(f"Service account '{target_principal}' cannot impersonate itself")
+    return resolved_project, effective_target_principal
+
+
+def _is_impersonation_config_error(exc: ValueError) -> bool:
+    message = str(exc)
+    return (
+        "conflicting impersonation" in message
+        or "cannot impersonate itself" in message
+        or "service_account_impersonation_url" in message
     )
 
 

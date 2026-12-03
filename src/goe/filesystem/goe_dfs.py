@@ -418,13 +418,23 @@ class CloudStorageDfsAdapter(GOEDfs):
             config=config,
         )
         self._db_path_suffix = db_path_suffix
-        self._google_kms_key_name = google_kms_key_name
+        self._google_kms_key_name = (
+            google_kms_key_name if google_kms_key_name is not None else self._storage_service._google_kms_key_name
+        )
         self._azure_account_name = azure_account_name
         self._azure_account_domain = self._storage_service._azure_account_domain
         self._config = config
         self._client = self._storage_service.client
         self.dfs_mechanism = self._storage_service.dfs_mechanism
         self.backend_dfs = self._storage_service.backend_dfs
+
+    def __enter__(self) -> CloudStorageDfsAdapter:
+        """Enter the adapter context manager."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close owned underlying storage handles on context exit."""
+        self.close()
 
     @property
     def storage_service(self) -> StagingStorageService:
@@ -442,6 +452,10 @@ class CloudStorageDfsAdapter(GOEDfs):
     def client(self) -> Any:
         """Return the underlying cloud storage SDK client."""
         return self._client
+
+    def close(self) -> None:
+        """Close owned object store handles held by the underlying StagingStorageService."""
+        self._storage_service.close()
 
     def container_exists(self, scheme: str, container: str) -> bool:
         """Return True if the specified bucket/container exists."""

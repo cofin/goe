@@ -1,13 +1,8 @@
----
-title: GOE Listener REST & MCP Service
-description: Asynchronous REST and MCP 2026-07-28 service powered by Litestar, Vertebra ASGI runtime, litestar-mcp 0.16.0, Oracle durable job queue, OpenTelemetry instrumentation, and bounded LRU + singleflight caching
----
-
 # GOE Listener REST & MCP Service
 
-This section documents the architecture, REST and MCP `2026-07-28` endpoints, Oracle-backed durable `sqlspec` job queue, Vertebra ASGI runtime gate, OpenTelemetry instrumentation, and bounded LRU + singleflight caching mechanics of the **GOE Listener** service (`src/goe/listener/`).
+This section documents the architecture, REST and MCP `2026-07-28` endpoints, Oracle-backed durable `GOE_QUEUE_*` job queue (`QueueService` and `WorkerRunner`), native `Vertebra` runtime (`vtb run`), `TelemetryPlugin` OpenTelemetry instrumentation, and `AsyncCacheStore` shared-memory caching of the **GOE Listener** service (`src/goe/listener/`).
 
 ## Chapters
 
-- [REST API & MCP Architecture](rest-api.md) - Litestar application factory, Vertebra ASGI runtime (`vertebra run goe.listener.asgi:app` and `verify_vertebra_runtime_gate`), `litestar-security` authentication across REST and `POST /mcp`, native `litestar-mcp 0.16.0` (`MCPConfig`, `MCPTaskConfig`, `MCPSkillsConfig`), `ConfirmationGate` MRTR + HMAC-SHA256 confirmation gating (`src/goe/listener/mcp.py`), `OpenTelemetryPlugin` / observational MCP span hooks (`src/goe/listener/telemetry.py`), and the full controller catalog (`SystemController`, `SchemasController`, `TablesController`, `OrchestrationController`, `GOEResourcesController`, `GOEPromptController`).
-- [Workers & Embedded Caching](worker-and-redis.md) - Oracle-backed durable `sqlspec` job queue (`OracleJobStore` with `FOR UPDATE SKIP LOCKED` on `GOE_LISTENER_JOBS` and cooperative `CANCEL_REQUESTED` cancellation in `src/goe/listener/jobs/`), `DurableJobWorker` (`goe listener start --worker-only`) with `_CooperativeCancelSink`, cluster node heartbeats (`GOE_LISTENER_ENDPOINTS`), and bounded LRU + singleflight `ListenerCache` + `ListenerCacheSink` (`src/goe/listener/cache.py`).
+- [REST API & MCP Architecture](rest-api.md) - Native `Vertebra` application factory (`create_app` in `src/goe/listener/app.py`), runtime verification (`verify_listener_runtime`), and `vtb run` builders (`src/goe/listener/runtime.py`). Also covers `SecurityPlugin` authentication (`src/goe/listener/security.py`), `AgentPlugin` MCP `2026-07-28` and `ConfirmationGate` (`src/goe/listener/mcp.py`), `ListenerTelemetryPlugin` (`src/goe/listener/telemetry.py`), `ZPagesPlugin`, `ProblemDetailsPlugin`, and the six REST/MCP controllers.
+- [Workers & Embedded Caching](worker-and-redis.md) - Oracle-backed durable queue stores (`GOEOracleQueueStore`, `GOEAsyncOracleQueueStore`, and `GOEQueueBackend`) across `GOE_QUEUE_JOBS`, `GOE_QUEUE_LEASES`, `GOE_QUEUE_UNIQUE_KEYS`, and `GOE_LISTENER_ENDPOINTS` (`src/goe/listener/jobs/store.py`). Also covers `QueueService` and `GOEWorkerRunner` (`goe listener worker` / `vtb run --worker-only`) with `LameDuckController` draining (`src/goe/listener/jobs/worker.py`) and `AsyncCacheStore`-backed `ListenerCache` (`src/goe/listener/cache.py`).

@@ -86,7 +86,7 @@ class SystemService:
     def get_db_unique_name(self) -> str:
         """Return the frontend database unique name."""
         assert self.config is not None
-        return self.config._get_frontend_connection().get_db_unique_name()
+        return str(self.config._get_frontend_connection().get_db_unique_name())
 
     def get_backend_type(self) -> str:
         """Return the configured backend distribution identifier."""

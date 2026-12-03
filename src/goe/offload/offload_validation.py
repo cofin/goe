@@ -10,7 +10,8 @@ from datetime import date, datetime
 from functools import lru_cache
 from typing import Any, cast
 
-import duckdb
+from vertebra._duckdb import SyncDuckDBClient
+from vertebra.db.adapters.duckdb import DuckDBConfig
 
 from goe.config.options import AggValidateOptions
 from goe.config.orchestration_config import OrchestrationConfig
@@ -159,35 +160,34 @@ def diff_rows_in_duckdb(
     columns = [str(k).upper() for k in source_rows[0].keys()]
     if not columns:
         return []
-    conn = duckdb.connect(":memory:")
+    duckdb_cfg = DuckDBConfig(database=":memory:")
+    client = SyncDuckDBClient(
+        duckdb_cfg.resolved_path(),
+        read_only=duckdb_cfg.read_only,
+        max_connections=1,
+        threads=1,
+    )
     try:
-        col_defs = ", ".join(f'"{col}" VARCHAR' for col in columns)
-        conn.execute(f"CREATE TABLE source_rows ({col_defs})")
-        conn.execute(f"CREATE TABLE target_rows ({col_defs})")
+        col_defs = ", ".join(f'"{col.replace(chr(34), chr(34) * 2)}" VARCHAR' for col in columns)
+        client.execute(f"CREATE TABLE source_rows ({col_defs})")
+        client.execute(f"CREATE TABLE target_rows ({col_defs})")
         placeholders = ", ".join("?" for _ in columns)
-        src_tuples = [
-            tuple(
-                None if row.get(k) is None and row.get(k.lower()) is None else str(row.get(k, row.get(k.lower())))
-                for k in columns
-            )
-            for row in source_rows
-        ]
-        tgt_tuples = [
-            tuple(
-                None if row.get(k) is None and row.get(k.lower()) is None else str(row.get(k, row.get(k.lower())))
-                for k in columns
-            )
-            for row in target_rows
-        ]
+        src_tuples: list[tuple[str | None, ...]] = []
+        for row in source_rows:
+            folded = {str(key).upper(): val for key, val in row.items()}
+            src_tuples.append(tuple(None if folded.get(col) is None else str(folded[col]) for col in columns))
+        tgt_tuples: list[tuple[str | None, ...]] = []
+        for row in target_rows:
+            folded = {str(key).upper(): val for key, val in row.items()}
+            tgt_tuples.append(tuple(None if folded.get(col) is None else str(folded[col]) for col in columns))
         if src_tuples:
-            conn.executemany(f"INSERT INTO source_rows VALUES ({placeholders})", src_tuples)
+            client.execute_many(f"INSERT INTO source_rows VALUES ({placeholders})", src_tuples)
         if tgt_tuples:
-            conn.executemany(f"INSERT INTO target_rows VALUES ({placeholders})", tgt_tuples)
-        cursor = conn.execute("SELECT * FROM source_rows EXCEPT SELECT * FROM target_rows")
-        fetched = cursor.fetchall()
-        return [dict(zip(columns, row)) for row in fetched]
+            client.execute_many(f"INSERT INTO target_rows VALUES ({placeholders})", tgt_tuples)
+        fetched, _ = client.fetch_rows("SELECT * FROM source_rows EXCEPT SELECT * FROM target_rows")
+        return [dict(zip(columns, row, strict=True)) for row in fetched]
     finally:
-        conn.close()
+        client.close()
 
 
 class ValidationSqlEngine(ValidationQueryEngineProtocol):

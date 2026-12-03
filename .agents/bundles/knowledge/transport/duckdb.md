@@ -1,7 +1,7 @@
 ---
 type: concept
 title: DuckDB 2.0 & duckdb-oracle Offload Transport
-description: Zero-JVM DuckDB 2.0 transport engine using sqlspec DuckDBConfig, cgroup resource bounding, cofin/duckdb-oracle, and built-in httpfs secrets for Oracle-to-Parquet offloads.
+description: Zero-JVM DuckDB 2.0 transport engine backed by vertebra._duckdb.SyncDuckDBClient, vertebra.db.adapters.duckdb.DuckDBConfig, cgroup resource clamping, cofin/duckdb-oracle, and core httpfs secrets with SyncGcsBearerSecretProvider.
 status: stable
 tags:
   - transport
@@ -10,23 +10,24 @@ tags:
   - gcs
   - parquet
   - opentelemetry
+  - vertebra
 generated:
   by: flow/0.26.0
   at: "2026-11-01T15:25:00Z"
 verified:
-  - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+  - by: agent:bb-executor
+    at: "2026-12-02T22:30:00Z"
+    commit: 930a484
 sources:
   - id: duckdb-engine
     resource: src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
     title: DuckDB 2.0 Session and Cloud Secret Engine
   - id: oracle-pushdown
-    resource: src/goe/offload/transport/duckdb/oracle_pushdown.py::attach_oracle
-    title: Oracle Extension Attachment and SCN Invariant Check
+    resource: src/goe/offload/transport/duckdb/oracle_pushdown.py::OracleExtensionTransport
+    title: Oracle Extension Pushdown Planner and Fallback Router
   - id: parquet-writer
-    resource: src/goe/offload/transport/duckdb/parquet_writer.py::copy_to_parquet
-    title: DuckDB Target-Typed Parquet Copy Writer
+    resource: src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter
+    title: DuckDB Parquet Copy Writer and Manifest Verifier
   - id: duckdb-transport
     resource: src/goe/offload/transport/duckdb_transport.py::OffloadTransportDuckDB
     title: DuckDB Offload Transport Implementation
@@ -35,38 +36,41 @@ sources:
 # DuckDB 2.0 & `duckdb-oracle` Offload Transport
 
 <!-- truth: start -->
-- `OffloadTransportDuckDB` (`src/goe/offload/transport/duckdb_transport.py`) targets `duckdb>=2.0.0` (`MIN_SUPPORTED_DUCKDB_VERSION = "2.0.0"` in `src/goe/offload/transport/duckdb_constants.py`), using the signed community `oracle` extension (`cofin/duckdb-oracle`) and built-in `httpfs` `TEMPORARY SECRET` over `gs://`, `s3://`, and `abfss://`.[^duckdb-engine][^duckdb-transport]
-- `TransportSelector` (`src/goe/offload/transport/selector.py`) automatically selects `QUERY_IMPORT` for `<= 5 GiB`, `DUCKDB` for `5 GiB < estimated_bytes <= 100 GiB`, and Spark transports above `100 GiB`.
-- `DuckDBSessionConfig` (`src/goe/offload/transport/duckdb/engine.py`) clamps `memory_limit` to 75% of effective cgroup v1/v2 or host RAM (`CgroupQuota.detect()`) and sets `preserve_insertion_order=False` and `parquet_metadata_cache=True`.[^duckdb-engine]
-- `verify_batch_scn_invariant(query, scn)` (`src/goe/offload/transport/duckdb/oracle_pushdown.py`) verifies that `AS OF SCN <scn>` is present in the extraction SQL before opening any DuckDB connection.[^oracle-pushdown]
-- When `cloud_secret is None` (local filesystem staging), `DuckDBEngine` skips `LOAD httpfs` unless an `httpfs`-backed URI (`gs://`, `s3://`, `abfss://`) is targeted.
+- `OffloadTransportDuckDB` (`src/goe/offload/transport/duckdb_transport.py`) runs on the embedded DuckDB 2.0 engine in `vertebra._duckdb` (`SyncDuckDBClient`, `SyncDuckDBCursor`, `DuckDBClientError`) and `vertebra.db.adapters.duckdb` (`DuckDBConfig`, `DuckDBSecretConfig`), enforcing `MIN_SUPPORTED_DUCKDB_VERSION = "2.0.0"` (`src/goe/offload/transport/duckdb_constants.py`).[^duckdb-engine][^duckdb-transport]
+- `TransportSelector` (`src/goe/offload/transport/selector.py`) selects `QUERY_IMPORT` for `<= 5 GiB`, `DUCKDB` for `5 GiB < estimated_bytes <= 100 GiB`, and Spark transports above `100 GiB`.
+- `DuckDBSessionConfig` (`src/goe/offload/transport/duckdb/engine.py`) clamps `memory_limit` to 75% of effective cgroup memory headroom (`CgroupQuota.detect()`), clamps threads to container CPU quota, and configures `preserve_insertion_order=false` and `parquet_metadata_cache=true`.[^duckdb-engine]
+- `CloudStorageSecretSpec` builds `DuckDBSecretConfig` temporary secrets over core `httpfs` for `gs://`, `s3://`, `s3a://`, and Azure (`az://`, `abfs://`, `abfss://`, `wasb://`, `wasbs://`), using `vertebra.storage.SyncGcsBearerSecretProvider` backed by `build_gcp_token_cache()` for automatic GCS OAuth token rotation.[^duckdb-engine][^duckdb-transport]
+- `verify_batch_scn_invariant(batch_sql, consistent_read, snapshot_scn)` checks that `AS OF SCN <snapshot_scn>` is present in every extraction query before opening any DuckDB session, and `DuckDBEngine` skips `LOAD httpfs` when `cloud_secret is None`.[^duckdb-engine][^oracle-pushdown]
 <!-- truth: end -->
 
 ## Key Modules (`src/goe/offload/transport/duckdb/`)
 
 - **`engine.py` (`src/goe/offload/transport/duckdb/engine.py`)**:
-  - `DuckDBSessionConfig(FrozenBaseStruct, frozen=True)` and `build_session_config()`: Clamps `memory_limit_bytes` to 75% of `CgroupQuota.detect()` and `threads` to `min(requested, cgroup_cores, 8)`, setting `database=":memory:goe_<execution_key>"`, `preserve_insertion_order=False`, and `parquet_metadata_cache=True`.
-  - `DuckDBEngine`: Wraps `sqlspec.adapters.duckdb.DuckDBConfig` and manages per-session `CREATE OR REPLACE TEMPORARY SECRET` registration for Oracle (`TYPE oracle`) and cloud storage (`CloudStorageSecretSpec` over `httpfs` for `gs://`, `s3://`, and `abfss://`, with 600s OAuth token refresh margin on GCS `BEARER_TOKEN` secrets).[^duckdb-engine]
+  - Imports `SyncDuckDBClient`, `SyncDuckDBCursor`, and `DatabaseError` (aliased as `DuckDBClientError`) directly from `vertebra._duckdb`, and uses `DuckDBConfig`, `DuckDBCore`, and `DuckDBSecretConfig` from `vertebra.db.adapters.duckdb` alongside `SyncGcsBearerSecretProvider` from `vertebra.storage`.
+  - `DuckDBSessionConfig(FrozenBaseStruct, frozen=True, kw_only=True)`: Computes `effective_memory_limit()` clamped to 75% of `CgroupQuota.detect()` (256 MiB floor) and `effective_threads()` clamped to container CPUs, targeting `:memory:goe_<execution_key>` with `preserve_insertion_order=false`, `parquet_metadata_cache=true`, `temp_directory="/tmp/goe_duckdb"`, and `max_temp_directory_size="90%"`.
+  - `DuckDBEngine`: Opens one shared `SyncDuckDBClient` configured via `DuckDBConfig` (`pool_max_size = max(8, parallelism + 2)`), loads `parquet`, loads or installs `httpfs` only when `cloud_secret` is supplied, optionally loads `cofin/duckdb-oracle` (`load_oracle_extension`), and registers `CREATE OR REPLACE TEMPORARY SECRET` statements via `configure_cloud_secret()`.
+  - `DuckDBEngine.cursor()`: Probes `DuckDBCore.probe_provider_needs_refresh` and `DuckDBCore.probe_provider_generation` under `_secret_lock` to rotate expiring GCS bearer tokens in place before yielding a `SyncDuckDBCursor`.
+  - `duckdb_engine_version()` & `verify_duckdb_version()`: Probe `SELECT version()` on `SyncDuckDBClient` and enforce `>= 2.0.0`.
+  - `attach_oracle()`, `parse_ezconnect_dsn()`, `build_cast_projection()`, and `verify_batch_scn_invariant()`: Parse EZConnect DSNs or TNS aliases (with optional `WALLET_PATH`), register temporary `TYPE oracle` secrets (`goe_ora_secret`) and `ATTACH IF NOT EXISTS '' AS goe_ora`, generate target Parquet `CAST` projections, and verify `AS OF SCN <scn>`.[^duckdb-engine]
 - **`oracle_pushdown.py` (`src/goe/offload/transport/duckdb/oracle_pushdown.py`)**:
-  - `attach_oracle()`: Builds EZConnect DSN (`host:port/service_name`) via `parse_oracle_dsn()`, issues `CREATE OR REPLACE TEMPORARY SECRET ... (TYPE oracle, ...)` and `ATTACH '<dsn>' AS goe_ora (TYPE ORACLE, SECRET ..., READ_ONLY)`, and configures `SET oracle_enable_pushdown = true`.
-  - `verify_batch_scn_invariant(query, scn)`: Enforces that `AS OF SCN <scn>` is present in the extraction SQL before any DuckDB connection opens.
-  - `build_oracle_scan_sql()`: Wraps the Oracle extraction query in `oracle_query('goe_ora', '...')`.[^oracle-pushdown]
+  - `OracleExtensionTransport.prepare_session()` attaches `goe_ora` on `SyncDuckDBClient` via `attach_oracle()` and clears cached metadata with `SELECT oracle_clear_cache();`.
+  - `OracleExtensionTransport.assess_table_eligibility()` checks Oracle Instant Client (`libclntsh`) availability and source column types (routing LOBs, intervals, timezone timestamps, `XMLTYPE`, `JSON`, `VECTOR`, `SDO_GEOMETRY`, `OBJECT`, and `NUMBER` precision above 18 to `OracleFallbackAssessment` Arrow extraction).
+  - `OracleExtensionTransport.build_oracle_query_relation_sql(plan, batch_index)` verifies `AS OF SCN` and wraps the split query in `SELECT <cast_projection> FROM oracle_query('goe_ora', '...')`.[^oracle-pushdown]
 - **`parquet_writer.py` (`src/goe/offload/transport/duckdb/parquet_writer.py`)**:
-  - `build_cast_projection()`: Generates target-typed SQL `CAST` expressions (`DECIMAL(p, s)`, `BIGINT`, `DOUBLE`, `VARCHAR`, `BLOB`, `DATE`, `TIMESTAMP`, plus synthetic partition expressions `GOE_PART_*`) from `ColumnSpec` metadata.
-  - `copy_to_parquet()`: Executes `COPY (<projected_sql>) TO '<staging_uri>' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880)` and verifies output row counts via `parquet_metadata()`.[^parquet-writer]
+  - `DuckDBParquetWriter` (`ParquetWriteOptions`, `StagedParquetFile`, `StagedFileManifest`) renders `COPY (<relation_sql>) TO '<target_uri>' (FORMAT PARQUET, COMPRESSION SNAPPY|ZSTD|UNCOMPRESSED, ..., RETURN_FILES true)`, supporting optional multi-file `PER_THREAD_OUTPUT true` (`FILE_SIZE_BYTES`, default `256 MiB`) and verifying row counts from Parquet footers via `parquet_file_metadata()` on `SyncDuckDBCursor`.[^parquet-writer]
 - **`duckdb_constants.py` & `duckdb_availability.py`**:
-  - Enforces `MIN_SUPPORTED_DUCKDB_VERSION = "2.0.0"`, `not use_oracle_wallet`, and `max_offload_chunk_size <= offload_transport_duckdb_max_bytes` (`100 GiB` default).
+  - Enforce BigQuery targets, `OFFLOAD_STAGING_FORMAT=PARQUET`, supported cloud URI schemes (`gs`, `s3`, `s3a`, `az`, `abfs`, `abfss`, `wasb`, `wasbs`), embedded `vertebra._duckdb` version `>= 2.0.0`, table size `<= offload_transport_duckdb_max_bytes` (`100 GiB` default), and absence of unsupported LOB/XML columns (`BLOB`, `CLOB`, `NCLOB`, `LONG`, `LONG RAW`, `XMLTYPE`).
 - **`duckdb_transport.py` (`src/goe/offload/transport/duckdb_transport.py`)**:
-  - `OffloadTransportDuckDB` executes single or parallel (`ThreadPoolExecutor`) batch extractions into `gs://`/`s3://`/`abfss://`/local Parquet files via `DuckDBEngine`, `attach_oracle`, and `copy_to_parquet`, with Clientless Thin PyCapsule Arrow fallback (`extract_oracle_to_parquet`) when the native `oracle` extension is unavailable.[^duckdb-transport]
+  - `OffloadTransportDuckDB` opens one shared `DuckDBEngine` wired to `SyncGcsBearerSecretProvider(build_gcp_token_cache(options, scopes=[DUCKDB_GCS_SCOPE]))` for GCS staging, runs single or parallel split batches across `ThreadPoolExecutor` worker cursors, or routes ineligible tables to the configured Arrow fallback (`OracleArrowStreamExtractor` in `src/goe/offload/transport/arrow_extractor.py`).[^duckdb-transport]
 
 ## Snapshot Invariant & Per-Batch Telemetry
 
-- **Mandatory `AS OF SCN` Verification (`verify_batch_scn_invariant`)**: Because each parallel worker thread opens an independent Oracle session via `ATTACH '<dsn>' AS goe_ora`, `OffloadTransportDuckDB._run_batch()` calls `verify_batch_scn_invariant(query, self._scn)` before opening a DuckDB connection, raising `OffloadTransportException` if `AS OF SCN <scn>` is absent.[^oracle-pushdown]
+- **Mandatory `AS OF SCN` Verification (`verify_batch_scn_invariant`)**: Because parallel batches execute independent Oracle queries through `ATTACH ... AS goe_ora`, `OffloadTransportDuckDB._batch_oracle_queries()` and `OracleExtensionTransport.build_oracle_query_relation_sql()` both call `verify_batch_scn_invariant()` before any DuckDB session opens, raising `ValueError` if `AS OF SCN <snapshot_scn>` is missing while consistent read is enabled.[^duckdb-engine][^oracle-pushdown]
 - **Parallel Execution & OpenTelemetry Spans**:
-  - Multi-batch runs (`degree_of_parallelism > 1`) dispatch `_run_batch` across `ThreadPoolExecutor(max_workers=self._dop)` via `submit_with_context()` (`src/goe/observability/context.py`) so active OpenTelemetry spans, W3C baggage, and SQLSpec `CorrelationContext` propagate to every worker thread.
-  - Each `_run_batch` is wrapped in `traced_duckdb_batch()` (`src/goe/observability/transport.py`), emitting a `SpanKind.CLIENT` span `goe.transport.duckdb.batch`.
+  - `OffloadTransportDuckDB._run_batches()` dispatches `_run_batch_traced` across `ThreadPoolExecutor` via `submit_with_context()` (`src/goe/observability/transport.py`) so active OpenTelemetry spans and context variables propagate to every worker thread.
+  - Each batch executes inside `traced_transport_batch("DUCKDB", batch)` (`src/goe/observability/transport.py`), emitting a `SpanKind.INTERNAL` span `goe.transport.duckdb.batch` annotated with `goe.transport.batch.index` and `goe.transport.batch.rows`, and wraps `DuckDBClientError` in `OffloadTransportException`.
 
-[^duckdb-engine]: `src/goe/offload/transport/duckdb/engine.py::DuckDBEngine` — DuckDB 2.0 session, cgroup memory clamping, and `TEMPORARY SECRET` configuration.
-[^oracle-pushdown]: `src/goe/offload/transport/duckdb/oracle_pushdown.py::attach_oracle` — Oracle extension attachment and `AS OF SCN` invariant check.
-[^parquet-writer]: `src/goe/offload/transport/duckdb/parquet_writer.py::copy_to_parquet` — Target-typed DuckDB Parquet writer and metadata verifier.
-[^duckdb-transport]: `src/goe/offload/transport/duckdb_transport.py::OffloadTransportDuckDB` — DuckDB offload transport implementation.
+[^duckdb-engine]: `src/goe/offload/transport/duckdb/engine.py::DuckDBEngine` — Shared `SyncDuckDBClient` engine, cgroup clamping, `DuckDBConfig`, and `DuckDBSecretConfig` rotation.
+[^oracle-pushdown]: `src/goe/offload/transport/duckdb/oracle_pushdown.py::OracleExtensionTransport` — Oracle extension pushdown planner, metadata cache clear, and Arrow fallback router.
+[^parquet-writer]: `src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter` — DuckDB Parquet `COPY` writer and `parquet_file_metadata()` footer verifier.
+[^duckdb-transport]: `src/goe/offload/transport/duckdb_transport.py::OffloadTransportDuckDB` — Shared-engine DuckDB 2.0 offload transport implementation.

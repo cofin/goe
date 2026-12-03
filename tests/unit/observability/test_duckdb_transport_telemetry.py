@@ -31,8 +31,7 @@ def test_batches_are_children_of_command(
     monkeypatch.setenv("ORA_SDTZ", "UTC")
     transport._offload_transport_method = "DUCKDB"
     transport._duckdb_temp_root = str(tmp_path)
-    monkeypatch.setattr(transport, "_gcs_access_token", lambda: ("token", "proj"), raising=False)
-    monkeypatch.setattr(transport, "_run_batch", lambda batch, sql, token, project, run_dir: 5, raising=False)
+    monkeypatch.setattr(transport, "_run_batch", lambda batch, sql: 5, raising=False)
     with traced_command("OFFLOAD", EXEC_ID) as command_op:
         assert transport._run_batches(["COPY 1", "COPY 2"]) == 10
     command_span_id = command_op.span.get_span_context().span_id

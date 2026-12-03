@@ -10,6 +10,9 @@ files = []
 [oracledb-boundary]
 files = []
 
+[retired-sdk-boundary]
+files = []
+
 [nested-import]
 files = []
 

@@ -5,6 +5,8 @@
 
 from pathlib import Path
 
+from vertebra._duckdb import SyncDuckDBCursor
+
 from goe.offload.transport.duckdb import (
     DuckDBEngine,
     DuckDBParquetWriter,
@@ -64,6 +66,7 @@ def test_parquet_writer_writes_multi_file_parquet_and_returns_verified_manifest(
             )
         )
         with engine.cursor() as cur:
+            assert isinstance(cur, SyncDuckDBCursor)
             manifest = writer.write_relation(
                 cur,
                 "SELECT i AS id, 'payload_' || i::VARCHAR AS label FROM range(10000) t(i)",
@@ -74,6 +77,20 @@ def test_parquet_writer_writes_multi_file_parquet_and_returns_verified_manifest(
         assert manifest.total_bytes > 0
         assert manifest.compression == "SNAPPY"
         assert sum(f.row_count for f in manifest.files) == 10_000
+
+        single_target = tmp_path / "single_part.parquet"
+        single_writer = DuckDBParquetWriter(ParquetWriteOptions(compression="SNAPPY", per_thread_output=False))
+        with engine.cursor() as cur:
+            single_manifest = single_writer.write_relation(
+                cur,
+                "SELECT i AS id FROM range(250) t(i)",
+                str(single_target),
+            )
+            assert DuckDBParquetWriter.read_footer_row_count(cur, str(single_target)) == 250
+        assert single_manifest.total_rows == 250
+        assert len(single_manifest.files) == 1
+        assert single_manifest.files[0].row_count == 250
+        assert single_manifest.files[0].size_bytes > 0
     finally:
         engine.close()
 

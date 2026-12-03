@@ -1,20 +1,19 @@
-# SPDX-FileCopyrightText: 2016 The GOE Authors
+# SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Orchestration controller for Litestar GOE Listener."""
+"""Orchestration controller for native Vertebra GOE Listener."""
 
 from __future__ import annotations
 
 import asyncio
-from typing import ClassVar, cast
+from collections.abc import Mapping, Sequence
+from typing import Any, ClassVar, cast
 
 import msgspec
-from litestar import get, post
-from litestar.di import NamedDependency
-from litestar.params import FromPath, FromQuery, JSONBody
-from litestar_mcp import MCPResourceLink, MCPToolResult, get_mcp_request_context, mcp_tool
-from litestar_security import AuthenticationPolicy, SecureController, required
 from opentelemetry import trace
+from vertebra import Controller, FromPath, FromQuery, JSONBody, NamedDependency, get, post
+from vertebra.agent import AgentContext, current_agent_context
+from vertebra.agent.mcp import ResourceLinkContent, ToolCallOutput, mcp_tool
 
 from goe.listener import exceptions, schemas, utils
 from goe.listener.cache import ListenerCache
@@ -34,19 +33,16 @@ from goe.util.concurrency import async_
 __all__ = ("OrchestrationController",)
 
 
-class OrchestrationController(SecureController):
-    """Controller for /api/orchestration endpoints."""
+class OrchestrationController(Controller):
+    """Controller for /api/orchestration execution, preview, presentation, sync, validation, and job endpoints."""
 
-    path = "/api/orchestration"
-    tags = ["Orchestration"]
-    auth: ClassVar[AuthenticationPolicy] = required("console-key")
+    path: ClassVar[str] = "/api/orchestration"
+    tags: ClassVar[Sequence[str]] = ("Orchestration",)
 
     @get("/executions/")
     @mcp_tool(
         "get_command_executions",
         description="List historical and active GOE command executions recorded in the repository.",
-        when_to_use="When auditing recent offload or schema operations and their completion statuses.",
-        returns="CommandExecutions containing count and typed CommandExecution records.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
     )
     async def get_command_executions(
@@ -82,8 +78,6 @@ class OrchestrationController(SecureController):
     @mcp_tool(
         "get_command_execution",
         description="Retrieve detailed status, parameters, and optional step timings for a single command execution.",
-        when_to_use="When inspecting step-by-step progress or failure details for a known execution_id.",
-        returns="CommandExecution with status, parameters, log path, and optional steps.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
     )
     async def get_command_execution(
@@ -108,8 +102,6 @@ class OrchestrationController(SecureController):
     @mcp_tool(
         "get_command_execution_log",
         description="Read the bounded tail of a command execution log file from local disk or cloud storage.",
-        when_to_use="When diagnosing a failed or running execution and inspecting its log output.",
-        returns="CommandExecutionLog with bounded log text and goe:// resource URI.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
     )
     async def get_command_execution_log(
@@ -141,31 +133,26 @@ class OrchestrationController(SecureController):
     @get("/executions/{execution_id:str}/execution-log/link/")
     @mcp_tool(
         "get_execution_log_link",
-        description="Return an MCPResourceLink pointer to the execution log resource without inlining the log body.",
-        when_to_use="When referencing an execution log URI for on-demand client fetching via resources/read.",
-        returns="MCPResourceLink pointing to goe://executions/{execution_id}/log.",
+        description="Return a ResourceLinkContent pointer to the execution log resource without inlining the log body.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
     )
     async def get_execution_log_link(
         self,
         execution_id: FromPath[str],
-    ) -> MCPResourceLink:
-        """Return an MCPResourceLink pointing to goe://executions/{execution_id}/log."""
+    ) -> ResourceLinkContent:
+        """Return a ResourceLinkContent pointing to goe://executions/{execution_id}/log."""
         execution_identifier = _parse_execution_id(execution_id)
         canonical_id = execution_identifier.as_str()
-        return MCPResourceLink(
+        return ResourceLinkContent(
             name=f"execution-{canonical_id}.log",
             uri=f"goe://executions/{canonical_id}/log",
-            mime_type="application/json",
             description=f"Bounded GOE command execution log for {canonical_id}.",
         )
 
     @get("/jobs/")
     @mcp_tool(
         "list_offload_jobs",
-        description="List durable GOE Listener background jobs ordered by creation time descending.",
-        when_to_use="When monitoring queued, running, failed, or cancelled background offload jobs.",
-        returns="JobListResponse with count and JobStatusResponse entries.",
+        description="List durable GOE Listener background jobs in GOE_QUEUE_JOBS ordered by creation time descending.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
     )
     async def list_offload_jobs(
@@ -192,9 +179,7 @@ class OrchestrationController(SecureController):
     @get("/jobs/{execution_id:str}/")
     @mcp_tool(
         "get_offload_job",
-        description="Retrieve the durable queue status, lease, retry attempt, and error message for a job.",
-        when_to_use="When polling the lifecycle state of a queued or running offload job by execution_id.",
-        returns="JobStatusResponse for the requested execution_id.",
+        description="Retrieve the durable GOE_QUEUE_JOBS status, lease, retry attempt, and error message for a job.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
     )
     async def get_offload_job(
@@ -212,14 +197,14 @@ class OrchestrationController(SecureController):
     @post("/offload/preview/")
     @mcp_tool(
         "preview_offload_plan",
-        description="Compute a side-effect-free dry-run OffloadPlanPreview and mint a confirmation_token.",
-        agent_instructions=(
-            "Call this read-only preview tool before execute_offload to inspect target DDL, partitions, "
-            "and estimated row/byte volume, and to obtain a signed confirmation_token."
-        ),
-        when_to_use="Before executing any table offload to verify the staged OffloadPlan and DDL.",
-        returns="OffloadPlanPreview with DDL, partition list, estimates, and signed ConfirmationChallenge.",
+        description="Compute a side-effect-free dry-run OffloadPlanPreview and mint a signed confirmation_token.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
+        meta={
+            "agent_instructions": (
+                "Call this read-only preview tool before execute_offload to inspect target DDL, partitions, "
+                "and estimated row/byte volume, and to obtain a signed confirmation_token."
+            ),
+        },
     )
     async def preview_offload_plan(
         self,
@@ -232,16 +217,15 @@ class OrchestrationController(SecureController):
     @post("/offload/")
     @mcp_tool(
         "execute_offload",
-        description="Enqueue a durable GOE table offload operation into the background job worker.",
-        agent_instructions=(
-            "Always run preview_offload_plan first to inspect the staged OffloadPlan and obtain a signed "
-            "confirmation_token, or complete the two-round MRTR confirmation challenge when execute=True."
-        ),
-        when_to_use="After verifying connectivity, table metadata, and preview_offload_plan for the target table.",
-        returns="CommandScheduled with execution_id and QUEUED status (plus job/log resource links in MCP).",
+        description="Enqueue a durable GOE table offload operation into GOE_QUEUE_JOBS for background worker execution.",
         annotations=DESTRUCTIVE_TOOL_ANNOTATIONS,
-        task_support="optional",
-        task_input_before_start=True,
+        meta={
+            "agent_instructions": (
+                "Always run preview_offload_plan first to inspect the staged OffloadPlan and obtain a signed "
+                "confirmation_token, or complete the confirmation challenge before enqueueing into GOE_QUEUE_JOBS "
+                "when execute=True."
+            ),
+        },
     )
     async def execute_offload_command(
         self,
@@ -250,15 +234,13 @@ class OrchestrationController(SecureController):
         confirmation_gate: NamedDependency[ConfirmationGate],
     ) -> schemas.CommandScheduled:
         """Submit a durable background offload operation."""
-        try:
-            ctx = get_mcp_request_context()
-        except RuntimeError:
-            ctx = None
-
+        ctx = current_agent_context()
         params = data.to_params_dict()
         should_execute = data.execute is not False
         if ctx is not None and should_execute:
-            challenge_result = confirmation_gate.require_mcp_confirmation(
+            challenge_result = _require_mcp_confirmation(
+                confirmation_gate,
+                ctx=ctx,
                 tool_name="execute_offload",
                 owner_table=data.owner_table,
                 payload=params,
@@ -267,7 +249,7 @@ class OrchestrationController(SecureController):
             if challenge_result is not None:
                 return cast("schemas.CommandScheduled", challenge_result)
 
-        utils.orchestrate.check_for_running_command(data.owner_table)
+        await asyncio.to_thread(utils.orchestrate.check_for_running_command, data.owner_table)
         execution_identifier = ExecutionId()
         canonical_id = execution_identifier.as_str()
         trace.get_current_span().set_attribute("goe.execution.id", canonical_id)
@@ -280,45 +262,86 @@ class OrchestrationController(SecureController):
                 payload=params,
             )
         except DuplicateActiveTableJobError as exc:
-            raise exceptions.ApplicationError(status_code=409, message=str(exc)) from exc
+            extra = {"existing_execution_id": exc.existing_execution_id} if exc.existing_execution_id else None
+            raise exceptions.ApplicationError(status_code=409, message=str(exc), extra=extra) from exc
 
         scheduled = schemas.CommandScheduled(execution_id=canonical_id)
         if ctx is not None:
-            return cast(
-                "schemas.CommandScheduled",
-                MCPToolResult(
-                    content=[
-                        MCPResourceLink(
-                            name=f"job-{canonical_id}",
-                            uri=f"goe://jobs/{canonical_id}",
-                            mime_type="application/json",
-                            description=f"Durable job status for {canonical_id}.",
-                        ),
-                        MCPResourceLink(
-                            name=f"execution-{canonical_id}.log",
-                            uri=f"goe://executions/{canonical_id}/log",
-                            mime_type="application/json",
-                            description=f"Bounded command execution log for {canonical_id}.",
-                        ),
-                    ],
-                    structured_content=msgspec.structs.asdict(scheduled),
-                ),
+            return cast("schemas.CommandScheduled", _build_scheduled_mcp_result(scheduled))
+        return scheduled
+
+    @post("/present/")
+    @mcp_tool(
+        "present_table",
+        description="Enqueue a durable GOE table presentation operation into GOE_QUEUE_JOBS for background worker execution.",
+        annotations=DESTRUCTIVE_TOOL_ANNOTATIONS,
+        meta={
+            "agent_instructions": (
+                "Inspect table offload status and metadata first, then provide a signed confirmation_token "
+                "or complete the confirmation challenge before enqueueing a presentation job into GOE_QUEUE_JOBS "
+                "when execute=True."
+            ),
+        },
+    )
+    async def present_table(
+        self,
+        data: JSONBody[schemas.PresentTableRequest],
+        job_store: NamedDependency[JobStoreProtocol],
+        confirmation_gate: NamedDependency[ConfirmationGate],
+    ) -> schemas.CommandScheduled:
+        """Submit a durable background table presentation operation."""
+        normalized_owner_table = _validate_owner_table(data.owner_table)
+        payload: dict[str, Any] = {
+            "command_type": "present",
+            "owner_table": normalized_owner_table,
+            "execute": data.execute,
+        }
+        ctx = current_agent_context()
+        if ctx is not None and data.execute:
+            challenge_result = _require_mcp_confirmation(
+                confirmation_gate,
+                ctx=ctx,
+                tool_name="present_table",
+                owner_table=normalized_owner_table,
+                payload=payload,
+                confirmation_token=data.confirmation_token,
             )
+            if challenge_result is not None:
+                return cast("schemas.CommandScheduled", challenge_result)
+
+        await asyncio.to_thread(utils.orchestrate.check_for_running_command, normalized_owner_table)
+        execution_identifier = ExecutionId()
+        canonical_id = execution_identifier.as_str()
+        trace.get_current_span().set_attribute("goe.execution.id", canonical_id)
+
+        try:
+            await asyncio.to_thread(
+                job_store.enqueue,
+                execution_id=canonical_id,
+                owner_table=normalized_owner_table,
+                payload=payload,
+            )
+        except DuplicateActiveTableJobError as exc:
+            extra = {"existing_execution_id": exc.existing_execution_id} if exc.existing_execution_id else None
+            raise exceptions.ApplicationError(status_code=409, message=str(exc), extra=extra) from exc
+
+        scheduled = schemas.CommandScheduled(execution_id=canonical_id)
+        if ctx is not None:
+            return cast("schemas.CommandScheduled", _build_scheduled_mcp_result(scheduled))
         return scheduled
 
     @post("/sync/")
     @mcp_tool(
         "apply_schema_sync",
         description="Synchronize additive schema drift (added/widened columns) from frontend RDBMS to backend.",
-        agent_instructions=(
-            "Run preview_schema_drift first to inspect DDL statements and obtain a confirmation_token, "
-            "or complete the two-round MRTR confirmation challenge when execute=True."
-        ),
-        when_to_use="After preview_schema_drift shows additive column additions or widenings on an offloaded table.",
-        returns="SchemaSyncExecutionResult detailing generated and applied DDL statements.",
         annotations=DESTRUCTIVE_TOOL_ANNOTATIONS,
-        task_support="optional",
-        task_input_before_start=True,
+        meta={
+            "agent_instructions": (
+                "Run preview_schema_drift first to inspect DDL statements and obtain a signed confirmation_token, "
+                "or complete the confirmation challenge when execute=True. Durable background orchestration jobs "
+                "are tracked in GOE_QUEUE_JOBS."
+            ),
+        },
     )
     async def apply_schema_sync(
         self,
@@ -328,14 +351,12 @@ class OrchestrationController(SecureController):
         confirmation_gate: NamedDependency[ConfirmationGate],
     ) -> schemas.SchemaSyncExecutionResult:
         """Synchronize schema drift between frontend and backend and invalidate table/schema cache keys."""
-        try:
-            ctx = get_mcp_request_context()
-        except RuntimeError:
-            ctx = None
-
+        ctx = current_agent_context()
         normalized_owner_table = data.owner_table.strip().upper()
         if ctx is not None and data.execute:
-            challenge_result = confirmation_gate.require_mcp_confirmation(
+            challenge_result = _require_mcp_confirmation(
+                confirmation_gate,
+                ctx=ctx,
                 tool_name="apply_schema_sync",
                 owner_table=normalized_owner_table,
                 payload={"owner_table": normalized_owner_table, "execute": True},
@@ -355,10 +376,7 @@ class OrchestrationController(SecureController):
     @mcp_tool(
         "validate_table",
         description="Run read-only cross-database aggregate validation and optional DuckDB row diff for a table.",
-        when_to_use="After an offload or schema sync to verify row counts and column aggregates match.",
-        returns="ValidationResultSummary with pass/fail status, aggregate functions, and optional row diffs.",
         annotations=READ_ONLY_TOOL_ANNOTATIONS,
-        task_support="optional",
     )
     async def validate_table(
         self,
@@ -371,25 +389,44 @@ class OrchestrationController(SecureController):
     @post("/executions/{execution_id:str}/cancel/")
     @mcp_tool(
         "cancel_offload_job",
-        description="Cancel a PENDING or CLAIMED durable offload job immediately, or request cooperative cancellation of a RUNNING job.",
-        agent_instructions=(
-            "Use this tool to cancel durable background offload jobs in GOE_LISTENER_JOBS by execution_id. "
-            "Use MCP tasks/cancel for in-flight MCP tool tasks created via the io.modelcontextprotocol/tasks extension."
+        description=(
+            "Cancel a ready durable offload job in GOE_QUEUE_JOBS immediately, or request cooperative "
+            "cancellation of a claimed running job."
         ),
-        when_to_use="When aborting a queued or running durable offload job identified by execution_id.",
-        returns="JobStatusResponse reflecting CANCELLED status or cancel_requested=True for RUNNING jobs.",
         annotations=IDEMPOTENT_MUTATION_ANNOTATIONS,
+        meta={
+            "agent_instructions": (
+                "Use this tool to cancel durable background offload jobs in GOE_QUEUE_JOBS by execution_id. "
+                "Use MCP tasks/cancel for in-flight MCP tool tasks created via the io.modelcontextprotocol/tasks extension."
+            ),
+        },
     )
     async def cancel_offload_job(
         self,
         job_store: NamedDependency[JobStoreProtocol],
+        confirmation_gate: NamedDependency[ConfirmationGate],
         execution_id: FromPath[str],
+        confirmation_token: FromQuery[str | None] = None,
     ) -> schemas.JobStatusResponse:
         """Cancel a durable offload job by execution_id or raise 404 when absent."""
         execution_identifier = _parse_execution_id(execution_id)
+        canonical_id = execution_identifier.as_str()
+        ctx = current_agent_context()
+        if ctx is not None:
+            challenge_result = _require_mcp_confirmation(
+                confirmation_gate,
+                ctx=ctx,
+                tool_name="cancel_offload_job",
+                owner_table=canonical_id,
+                payload={"execution_id": canonical_id},
+                confirmation_token=confirmation_token,
+            )
+            if challenge_result is not None:
+                return cast("schemas.JobStatusResponse", challenge_result)
+
         record = await asyncio.to_thread(
             job_store.cancel_job,
-            execution_id=execution_identifier.as_str(),
+            execution_id=canonical_id,
             reason="Cancelled via Listener API",
         )
         if record is None:
@@ -406,3 +443,65 @@ def _parse_execution_id(raw_id: str) -> ExecutionId:
             status_code=400,
             message=f"Invalid execution_id UUID: {raw_id}",
         ) from exc
+
+
+def _validate_owner_table(raw_owner_table: str) -> str:
+    """Validate and normalize OWNER.TABLE input or raise HTTP 400 ApplicationError."""
+    cleaned = (raw_owner_table or "").strip()
+    if "." not in cleaned:
+        raise exceptions.ApplicationError(
+            status_code=400,
+            message="Could not determine owner and table from supplied input.",
+        )
+    owner, table_name = cleaned.split(".", 1)
+    owner_clean = owner.strip()
+    table_clean = table_name.strip()
+    if not owner_clean or not table_clean:
+        raise exceptions.ApplicationError(
+            status_code=400,
+            message="Could not determine owner and table from supplied input.",
+        )
+    return f"{owner_clean.upper()}.{table_clean.upper()}"
+
+
+def _require_mcp_confirmation(
+    confirmation_gate: ConfirmationGate,
+    *,
+    ctx: AgentContext | None,
+    tool_name: str,
+    owner_table: str,
+    payload: Mapping[str, Any],
+    confirmation_token: str | None = None,
+) -> Any | None:
+    """Enforce handler-level confirmation challenges inside an active AgentContext."""
+    if ctx is None:
+        return None
+    require_fn = getattr(confirmation_gate, "require_mcp_confirmation", None)
+    if callable(require_fn):
+        return require_fn(
+            tool_name=tool_name,
+            owner_table=owner_table,
+            payload=payload,
+            confirmation_token=confirmation_token,
+        )
+    return None
+
+
+def _build_scheduled_mcp_result(scheduled: schemas.CommandScheduled) -> ToolCallOutput:
+    """Wrap CommandScheduled in ToolCallOutput with goe:// job and execution log resource links."""
+    canonical_id = scheduled.execution_id
+    return ToolCallOutput(
+        content=(
+            ResourceLinkContent(
+                name=f"job-{canonical_id}",
+                uri=f"goe://jobs/{canonical_id}",
+                description=f"Durable job status for {canonical_id}.",
+            ),
+            ResourceLinkContent(
+                name=f"execution-{canonical_id}.log",
+                uri=f"goe://executions/{canonical_id}/log",
+                description=f"Bounded command execution log for {canonical_id}.",
+            ),
+        ),
+        structuredContent=msgspec.structs.asdict(scheduled),
+    )

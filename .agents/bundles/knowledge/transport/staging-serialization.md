@@ -1,58 +1,77 @@
 ---
 type: concept
 title: Staging Serialization & Encoders
-description: Zero-Python-row ArrowParquetStagingWriter, OracleArrowBatchExtractor, StagingFileSpec, and Parquet/Avro staging adapters.
+description: OracleArrowStreamExtractor over VTBARROW query_arrow and fetch_df_batches, ArrowParquetStagingWriter streaming via SyncDuckDBClient.load_from_arrow, ArrowAvroStagingWriter, and Parquet/Avro staging file contracts.
 status: stable
 tags:
   - transport
   - serialization
   - arrow
   - parquet
-  - pyarrow
+  - avro
+  - duckdb
+  - vertebra
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.30.1
+  at: "2026-12-02T22:30:00Z"
 verified:
-  - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+  - by: agent:bb-executor
+    at: "2026-12-02T22:30:00Z"
+    commit: 930a484
 sources:
   - id: arrow-writers
     resource: src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter
-    title: Columnar PyArrow Parquet Staging Writer
+    title: Streaming Arrow-to-Parquet Staging Writer
   - id: arrow-extractor
-    resource: src/goe/offload/transport/arrow_extractor.py::OracleArrowBatchExtractor
-    title: Oracle PyArrow RecordBatch Extractor
+    resource: src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor
+    title: Lazy Oracle Arrow Stream Extractor
+  - id: parquet-writer
+    resource: src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter
+    title: DuckDB Parquet COPY Writer and Manifest Verifier
   - id: staging-file
-    resource: src/goe/offload/staging/staging_file.py::StagingFileSpec
-    title: Canonical Staging File Specification
+    resource: src/goe/offload/staging/staging_file.py::OffloadStagingFileInterface
+    title: Abstract Staging File Schema Contract
 ---
 
 # Staging Serialization & Encoders
 
 <!-- truth: start -->
-- `OracleArrowBatchExtractor` (`src/goe/offload/transport/arrow_extractor.py`) and `ArrowParquetStagingWriter` (`src/goe/offload/staging/arrow_writers.py`) stream Oracle result batches into Parquet files (`row_group_size = 122_880`) with schema, row-count, and cell-value parity against `OffloadTransportDuckDB`.[^arrow-writers][^arrow-extractor]
-- `StagingFileSpec` (`src/goe/offload/staging/staging_file.py`) and `OffloadStagingParquetFile` (`src/goe/offload/staging/parquet/parquet_staging_file.py`) define the staging file metadata and column cast contracts.[^staging-file]
-- High-precision Oracle `NUMBER(p, s)` values map to `pa.decimal128(p, s)` and timestamps map to `pa.timestamp("us")` with explicit UTC normalization.
+- `OracleArrowStreamExtractor` (`src/goe/offload/transport/arrow_extractor.py`) streams Oracle queries into a lazy `pyarrow.RecordBatchReader`, preferring `vertebra._oracle` `VTBARROW` `query_arrow` with `fetch_df_batches` and DB-API cursor fallbacks.[^arrow-extractor]
+- `ArrowParquetStagingWriter` (`src/goe/offload/staging/arrow_writers.py`) loads Arrow batches into a scoped DuckDB staging table via `SyncDuckDBClient.load_from_arrow`, emits Parquet through `DuckDBParquetWriter`, handles 0-batch empty tables, and drops the staging table in `finally`.[^arrow-writers][^parquet-writer]
+- `OffloadStagingFileInterface` (`src/goe/offload/staging/staging_file.py`), `OffloadStagingParquetFile`, and `OffloadStagingAvroFile` define canonical-to-staging column mappings through `TYPE_REGISTRY`.[^staging-file]
 <!-- truth: end -->
 
-## Staging Engines
+## Streaming Arrow Extraction (`src/goe/offload/transport/arrow_extractor.py`)
 
-### Zero-Python-Row Arrow Parquet Pipeline (`src/goe/offload/staging/arrow_writers.py` & `src/goe/offload/transport/arrow_extractor.py`)
-- **`canonical_columns_to_arrow_schema(columns, binary_in_base64=False)`**: Deterministically maps GOE `ColumnSpec` metadata to an explicit `pyarrow.Schema` (`pa.decimal128(p, s)`, `pa.int64()`, `pa.float64()`, `pa.string()`, `pa.binary()`, `pa.date32()`, `pa.timestamp("us", tz=...)`).[^arrow-writers]
-- **`OracleArrowBatchExtractor` (`src/goe/offload/transport/arrow_extractor.py`)**: Streams Arrow record batches from `sqlspec.adapters.oracledb` (`fetch_df_batches`), falling back to columnar `pa.RecordBatch.from_pydict` batch construction when a test double or cursor does not expose native Arrow batches, and normalizes column types and Base64 binary encoding in vectorized Arrow compute passes.[^arrow-extractor]
-- **`ArrowParquetStagingWriter` (`src/goe/offload/staging/arrow_writers.py`)**: Streams `pa.RecordBatch` chunks directly into `pyarrow.parquet.ParquetWriter(..., compression="SNAPPY", use_dictionary=True, write_statistics=True)` with bounded row-group buffering (`row_group_size = 122_880`) and returns `(rows_written, bytes_written)`.
-- **`extract_oracle_to_parquet()`**: End-to-end helper combining `OracleArrowBatchExtractor` and `ArrowParquetStagingWriter` used by `OffloadTransportQueryImport` (`src/goe/offload/transport/query_import.py`).
+`OffloadTransportQueryImport` (`src/goe/offload/transport/query_import.py`) streams source queries through `OracleOffloadTransportRdbmsApi.arrow_batch_extraction` and `OracleArrowStreamExtractor` (`ArrowExtractionConfig`, default `batch_size = 65_536`).[^arrow-extractor]
 
-### Staging File Specs (`src/goe/offload/staging/`)
-- **`StagingFileSpec` (`src/goe/offload/staging/staging_file.py`)**: Immutable `FrozenBaseStruct` staging specification replacing the legacy `staging_file_factory.py`.[^staging-file]
-- **`OffloadStagingParquetFile` (`src/goe/offload/staging/parquet/parquet_staging_file.py`) & `OffloadStagingAvroFile` (`src/goe/offload/staging/avro/avro_staging_file.py`)**: Provide staging schema formatting and compatibility for Parquet (default on GCP, Snowflake, Synapse) and Avro (Hadoop/Impala).
+- **Primary Path (`VTBARROW` `query_arrow`)**: `extract_record_batch_reader` checks the connection and its wrapped client (`_client`, `client`, `raw_connection`) for `query_arrow`. It invokes `query_arrow(sql_text, params=..., batch_size=...)`, normalizes yielded batches lazily, and closes the Arrow result resource in `finally`.
+- **Fallback Paths (`fetch_df_batches` and DB-API Cursor)**: When `query_arrow` is absent, `extract_record_batch_reader` streams Arrow PyCapsule frames from `conn.fetch_df_batches(..., fetch_decimals=True)`. Connections without Arrow batch support fall back to `from_cursor` (`fetchmany(batch_size)`), with `output_type_handler` handling LOBs, intervals, and high-precision `NUMBER` values.
+- **Schema Alignment & Normalization**: `build_expected_arrow_schema(staging_columns)` maps `ColumnSpec` Parquet and Avro types (`STAGING_TO_ARROW_TYPE`) to a `pyarrow.Schema`. `normalize_batch` scrubs `NaN`/`Inf` floats when `nan_values_as_null=True`, applies vectorized `pyarrow.compute.cast`, and handles Base64 binary values and Oracle `TIMESTAMP WITH LOCAL TIME ZONE` strings.
+
+## Arrow-to-Parquet & Arrow-to-Avro Writers (`src/goe/offload/staging/arrow_writers.py`)
+
+### `ArrowParquetStagingWriter`
+- **Scoped DuckDB Table Loading**: `write(reader, staging_columns, target_uri)` allocates a unique table name (`goe_arrow_stage_<uuid>`) on the supplied or ephemeral `DuckDBEngine`. It pulls the first non-empty batch and streams the full `pa.RecordBatchReader` into DuckDB via `SyncDuckDBClient.load_from_arrow(table_name, stream_reader)`.[^arrow-writers]
+- **Zero-Batch Empty Staging**: When `reader` yields zero rows or batches, `write` executes `CREATE TABLE` DDL derived from `reader.schema` and `effective_columns` (`_build_empty_stage_table_ddl`) so valid typed Parquet output is still produced.
+- **Parquet Export & Cleanup**: `DuckDBParquetWriter.write_relation` executes `COPY (SELECT <cast_projection> FROM <table_name>) TO ... (FORMAT PARQUET, COMPRESSION ..., RETURN_FILES true)` and verifies footer row counts via `parquet_file_metadata(...)`, returning a `StagedFileManifest`. A `finally` block always runs `DROP TABLE IF EXISTS <table_name>;` and closes any self-owned `DuckDBEngine`.[^parquet-writer]
+
+### `ArrowAvroStagingWriter`
+- Streams `pa.RecordBatchReader` chunks into an Avro container file using `fastavro` (with `avro.datafile` fallback) and `deflate` or `null` compression, returning a `StagedFileManifest`.
+- Coerces `Decimal`, `bytes`, and Base64-encoded binary columns to match target Avro primitive types.
+
+## Staging File Contracts (`src/goe/offload/staging/`)
+
+- **`OffloadStagingFileInterface` (`src/goe/offload/staging/staging_file.py`)**: Abstract interface mapping canonical `ColumnSpec` lists to staging columns, simplified staging names, file schema representations, and Spark Java primitive hints.[^staging-file]
+- **`OffloadStagingParquetFile` (`src/goe/offload/staging/parquet/parquet_staging_file.py`)**: Translates canonical columns via `TYPE_REGISTRY` (`MappingTarget.PARQUET`) for Google Cloud BigQuery, Snowflake, and Synapse staging.
+- **`OffloadStagingAvroFile` & `OffloadStagingAvroImpalaFile` (`src/goe/offload/staging/avro/avro_staging_file.py`)**: Translate canonical columns via `TYPE_REGISTRY` (`MappingTarget.AVRO` and `MappingTarget.AVRO_IMPALA`) for Hadoop and Impala staging.
 
 ## Special Type Handling
 
-- **Base64 Binary Encoding**: Binary columns (`RAW`, `BLOB`, `VARBINARY`) are converted to Base64 strings when `transport_binary_data_in_base64()` is active.
-- **High-Precision Decimal & Timestamp Preservation**: High-precision Oracle `NUMBER(p, s)` values map to `pa.decimal128(p, s)` (or string representation when unconstrained), and timestamps map to `pa.timestamp("us")` with explicit UTC/time-zone handling so `QueryImport` and `DuckDB` produce identical Parquet physical schemas.
+- **Base64 Binary Encoding**: Binary columns (`RAW`, `BLOB`, `VARBINARY`) encode to Base64 strings when `transport_binary_data_in_base64()` is enabled, and `ArrowAvroStagingWriter` decodes Base64 strings back to raw bytes when targeting Avro `bytes` fields.
+- **Nullability & Cast Parity**: `_build_arrow_parquet_projection` wraps nullable column casts in `CASE WHEN ... IS NULL THEN NULL ELSE CAST(...) END` using `DUCKDB_PARQUET_CAST_TYPES`, keeping Query Import and DuckDB Parquet physical schemas aligned.
 
-[^arrow-writers]: `src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter` — Columnar PyArrow Parquet staging writer and schema builder.
-[^arrow-extractor]: `src/goe/offload/transport/arrow_extractor.py::OracleArrowBatchExtractor` — Streaming Oracle-to-PyArrow RecordBatch extractor.
-[^staging-file]: `src/goe/offload/staging/staging_file.py::StagingFileSpec` — Immutable staging file specification.
+[^arrow-writers]: `src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter` — Streaming Arrow-to-Parquet staging writer backed by `SyncDuckDBClient.load_from_arrow`.
+[^arrow-extractor]: `src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor` — Lazy Oracle Arrow batch extractor over `VTBARROW` `query_arrow`, `fetch_df_batches`, and DB-API cursors.
+[^parquet-writer]: `src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter` — DuckDB Parquet `COPY` writer and footer-verified `StagedFileManifest` builder.
+[^staging-file]: `src/goe/offload/staging/staging_file.py::OffloadStagingFileInterface` — Abstract staging file schema interface.

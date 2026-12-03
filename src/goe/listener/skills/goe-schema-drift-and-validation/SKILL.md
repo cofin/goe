@@ -9,21 +9,21 @@ description: Runbook for detecting frontend/backend schema drift, applying schem
 
 1. Read `goe://schemas/{schema_name}/{table_name}/drift` or call `preview_schema_drift` (`GET /api/system/schemas/{schema_name}/{table_name}/drift/`).
 2. Inspect the returned `SchemaDiff`:
-   - `has_drift`: boolean indicator of frontend vs backend divergence.
-   - `added_columns`: columns present in the frontend RDBMS table but absent from the backend table.
-   - `missing_columns`: columns present in the backend table but absent from the frontend RDBMS table.
-   - `type_mismatches`: columns whose frontend and backend canonical data types diverge.
-   - `ddl_statements`: backend `ALTER TABLE ... ADD COLUMN` statements planned for additive columns.
+   - `additions`: columns present in the frontend RDBMS table but absent from the backend table.
+   - `widenings`: columns whose precision, scale, or length widened on the frontend.
+   - `nullability_relaxations`: columns that became nullable on the frontend.
+   - `partition_drops`: source partitions dropped since the previous offload.
+   - `ddl_statements`: backend `ALTER TABLE` statements planned for compatible schema changes.
    - `confirmation_challenge`: signed challenge bound to `apply_schema_sync` for `{schema_name}.{table_name}`.
 
 ## Applying Schema Synchronization
 
-1. Verify that `added_columns` are expected and that any `type_mismatches` are resolved before mutating the backend table.
+1. Verify that `additions`, `widenings`, and `nullability_relaxations` are expected and review `ddl_statements` before mutating the backend table.
 2. Call `apply_schema_sync` (`POST /api/orchestration/sync/`) with `owner_table="{schema_name}.{table_name}"`, `execute=true`, and the `confirmation_token` from `preview_schema_drift` (or confirm interactively via MRTR).
-3. Re-read `goe://schemas/{schema_name}/{table_name}/drift` to confirm `has_drift` is `false`.
+3. Re-read `goe://schemas/{schema_name}/{table_name}/drift` to confirm `additions`, `widenings`, `nullability_relaxations`, and `ddl_statements` are empty (and `has_drift` is `false` on `SchemaSyncExecutionResult`).
 
 ## Cross-Database Validation
 
-1. Call `validate_table` (`POST /api/orchestration/validate/`) with:
-   - `validation_type="count"` or `"aggregate"` for fast SQL pushdown verification (passing `scn` for Oracle Flashback snapshot consistency when needed).
-   - `validation_type="row"` (with `key_columns`, `where_clause`, and `limit`) for DuckDB row-level diffing (`missing_in_target_count`, `missing_in_source_count`, `mismatched_row_count`).
+1. Call `validate_table` (`POST /api/orchestration/validate/`) using `ValidateTableRequest` fields:
+   - `aggregate_functions` (for example `["COUNT", "MIN", "MAX"]`), `select_columns`, `filters`, `group_bys`, `skip_boundary_check`, `frontend_parallelism`, and optional `as_of_scn` for Oracle Flashback snapshot consistency.
+   - Set `include_row_diff=true` to return DuckDB row-level discrepancies in `ValidationResultSummary.differing_rows` alongside `passed` and `summary_message`.

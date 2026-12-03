@@ -352,9 +352,11 @@ class ListenerOperationsService:
             repo_client.close()
 
 
-def get_operations_service() -> ListenerOperationsService:
-    """Provide a ListenerOperationsService instance for Litestar dependency injection."""
-    return ListenerOperationsService()
+def get_operations_service(
+    confirmation_gate: ConfirmationGate | None = None,
+) -> ListenerOperationsService:
+    """Provide a ListenerOperationsService instance for Vertebra dependency injection."""
+    return ListenerOperationsService(confirmation_gate=confirmation_gate)
 
 
 class _LiveFrontendDiscoveryGateway:

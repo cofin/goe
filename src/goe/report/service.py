@@ -11,7 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import duckdb
+from vertebra._duckdb import SyncDuckDBClient
+from vertebra.db.adapters.duckdb import DuckDBConfig
 
 from goe.config.orchestration_config import OrchestrationConfig
 from goe.exceptions import OffloadOptionError
@@ -299,25 +300,31 @@ class StatusReportService:
                 tables=(),
             )
 
-        conn = duckdb.connect(":memory:")
+        duckdb_cfg = DuckDBConfig(database=":memory:")
+        client = SyncDuckDBClient(
+            duckdb_cfg.resolved_path(),
+            read_only=duckdb_cfg.read_only,
+            max_connections=1,
+            threads=1,
+        )
         try:
-            conn.execute(
+            client.execute(
                 "CREATE TABLE part_metrics ("
                 "schema_name VARCHAR, table_name VARCHAR, "
                 "s_rows BIGINT, s_bytes BIGINT, t_rows BIGINT, t_bytes BIGINT, "
                 "rec_rows BIGINT, rec_bytes BIGINT)"
             )
-            conn.executemany("INSERT INTO part_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?)", part_tuples)
-            rollup_rows = conn.execute(
+            client.execute_many("INSERT INTO part_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?)", part_tuples)
+            rollup_rows, _ = client.fetch_rows(
                 "SELECT schema_name, table_name, "
                 "CAST(SUM(s_rows) AS BIGINT), CAST(SUM(s_bytes) AS BIGINT), "
                 "CAST(SUM(t_rows) AS BIGINT), CAST(SUM(t_bytes) AS BIGINT), "
                 "CAST(SUM(rec_rows) AS BIGINT), CAST(SUM(rec_bytes) AS BIGINT) "
                 "FROM part_metrics "
                 "GROUP BY ROLLUP (schema_name, table_name)"
-            ).fetchall()
+            )
         finally:
-            conn.close()
+            client.close()
 
         table_totals: dict[tuple[str, str], tuple[int, int, int, int, int, int]] = {}
         grand_totals = (0, 0, 0, 0, 0, 0)

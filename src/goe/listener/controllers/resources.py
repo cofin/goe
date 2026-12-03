@@ -6,13 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import ClassVar
 
-from litestar import get
-from litestar.di import NamedDependency
-from litestar.params import FromPath
-from litestar_mcp import mcp_resource
-from litestar_security import AuthenticationPolicy, SecureController, required
+from vertebra import Controller, FromPath, NamedDependency, get
+from vertebra.agent.mcp import mcp_resource
 
 from goe.connect.models import ConnectivityReport
 from goe.listener import exceptions, schemas, utils
@@ -29,20 +27,17 @@ from goe.util.concurrency import async_
 __all__ = ("GOEResourcesController",)
 
 
-class GOEResourcesController(SecureController):
-    """Hidden Litestar controller publishing static goe:// resources and RFC 6570 resource templates."""
+class GOEResourcesController(Controller):
+    """Hidden Vertebra controller publishing static goe:// resources and RFC 6570 resource templates."""
 
-    path = "/api/_mcp/resources"
-    tags = ["MCP Resources"]
-    include_in_schema = False
-    auth: ClassVar[AuthenticationPolicy] = required("console-key")
+    path: ClassVar[str] = "/api/_mcp/resources"
+    tags: ClassVar[Sequence[str]] = ("MCP Resources",)
+    include_in_schema: ClassVar[bool] = False
 
-    @get(
-        "/system/status/",
-        mcp_resource_uri="goe://system/status",
-    )
+    @get("/system/status/")
     @mcp_resource(
-        "system_status",
+        "goe://system/status",
+        name="system_status",
         description="GOE Listener application liveness and health status.",
         mime_type="application/json",
     )
@@ -50,12 +45,10 @@ class GOEResourcesController(SecureController):
         """Return goe://system/status health resource."""
         return schemas.HealthCheck(status="OK")
 
-    @get(
-        "/system/connectivity/",
-        mcp_resource_uri="goe://system/connectivity",
-    )
+    @get("/system/connectivity/")
     @mcp_resource(
-        "system_connectivity",
+        "goe://system/connectivity",
+        name="system_connectivity",
         description="Frontend, backend, and staging storage connectivity probe results.",
         mime_type="application/json",
     )
@@ -66,12 +59,10 @@ class GOEResourcesController(SecureController):
         """Return goe://system/connectivity probe report."""
         return await asyncio.to_thread(system_service.check_connectivity)
 
-    @get(
-        "/system/config/",
-        mcp_resource_uri="goe://system/config",
-    )
+    @get("/system/config/")
     @mcp_resource(
-        "system_config",
+        "goe://system/config",
+        name="system_config",
         description="GOE Listener endpoint configuration, database unique name, and frontend/backend types.",
         mime_type="application/json",
     )
@@ -102,12 +93,10 @@ class GOEResourcesController(SecureController):
             backend_type=system_service.get_backend_type(),
         )
 
-    @get(
-        "/reports/status/",
-        mcp_resource_uri="goe://reports/status",
-    )
+    @get("/reports/status/")
     @mcp_resource(
-        "status_report",
+        "goe://reports/status",
+        name="status_report",
         description="Aggregated GOE Offload Status Report across schemas and tables.",
         mime_type="application/json",
     )
@@ -118,12 +107,12 @@ class GOEResourcesController(SecureController):
         """Return goe://reports/status envelope resource."""
         return await async_(system_service.get_status_report)()
 
-    @get(
-        "/reports/status/{schema_filter:str}/",
-        mcp_resource="schema_status_report",
-        mcp_resource_template="goe://reports/status/{schema_filter}",
-        mcp_resource_description="GOE Offload Status Report filtered by frontend schema name.",
-        mcp_resource_mime_type="application/json",
+    @get("/reports/status/{schema_filter:str}/")
+    @mcp_resource(
+        "goe://reports/status/{schema_filter}",
+        name="schema_status_report",
+        description="GOE Offload Status Report filtered by frontend schema name.",
+        mime_type="application/json",
     )
     async def read_schema_status_report(
         self,
@@ -133,12 +122,10 @@ class GOEResourcesController(SecureController):
         """Return goe://reports/status/{schema_filter} templated resource."""
         return await async_(system_service.get_status_report)(schema_name=schema_filter)
 
-    @get(
-        "/schemas/",
-        mcp_resource_uri="goe://schemas",
-    )
+    @get("/schemas/")
     @mcp_resource(
-        "offloadable_schemas",
+        "goe://schemas",
+        name="offloadable_schemas",
         description="Offloadable frontend database schemas and hybrid schema metadata.",
         mime_type="application/json",
     )
@@ -155,12 +142,12 @@ class GOEResourcesController(SecureController):
         typed_results = [schemas.OffloadableSchema.from_item(item) for item in (raw_schemas or [])]
         return schemas.OffloadableSchemas(count=len(typed_results), results=typed_results)
 
-    @get(
-        "/schemas/{schema_name:str}/tables/",
-        mcp_resource="schema_tables",
-        mcp_resource_template="goe://schemas/{schema_name}/tables",
-        mcp_resource_description="Tables in a frontend schema with offload status and sizes.",
-        mcp_resource_mime_type="application/json",
+    @get("/schemas/{schema_name:str}/tables/")
+    @mcp_resource(
+        "goe://schemas/{schema_name}/tables",
+        name="schema_tables",
+        description="Tables in a frontend schema with offload status and sizes.",
+        mime_type="application/json",
     )
     async def read_schema_tables(
         self,
@@ -177,12 +164,12 @@ class GOEResourcesController(SecureController):
         typed_results = [schemas.TableDetail.from_item(item) for item in (raw_tables or [])]
         return schemas.TableDetails(count=len(typed_results), results=typed_results)
 
-    @get(
-        "/schemas/{schema_name:str}/{table_name:str}/columns/",
-        mcp_resource="table_columns",
-        mcp_resource_template="goe://schemas/{schema_name}/{table_name}/columns",
-        mcp_resource_description="Column definitions, precision, scale, and nullability for a table.",
-        mcp_resource_mime_type="application/json",
+    @get("/schemas/{schema_name:str}/{table_name:str}/columns/")
+    @mcp_resource(
+        "goe://schemas/{schema_name}/{table_name}/columns",
+        name="table_columns",
+        description="Column definitions, precision, scale, and nullability for a table.",
+        mime_type="application/json",
     )
     async def read_table_columns(
         self,
@@ -200,12 +187,12 @@ class GOEResourcesController(SecureController):
         typed_results = [schemas.ColumnDetail.from_item(item) for item in (raw_columns or [])]
         return schemas.ColumnDetails(count=len(typed_results), results=typed_results)
 
-    @get(
-        "/schemas/{schema_name:str}/{table_name:str}/partitions/",
-        mcp_resource="table_partitions",
-        mcp_resource_template="goe://schemas/{schema_name}/{table_name}/partitions",
-        mcp_resource_description="Partitions and nested subpartitions for a frontend table.",
-        mcp_resource_mime_type="application/json",
+    @get("/schemas/{schema_name:str}/{table_name:str}/partitions/")
+    @mcp_resource(
+        "goe://schemas/{schema_name}/{table_name}/partitions",
+        name="table_partitions",
+        description="Partitions and nested subpartitions for a frontend table.",
+        mime_type="application/json",
     )
     async def read_table_partitions(
         self,
@@ -235,12 +222,12 @@ class GOEResourcesController(SecureController):
         typed_partitions = await listener_cache.get_or_load(cache_key, _load_partitions)
         return schemas.PartitionDetails(count=len(typed_partitions), results=typed_partitions)
 
-    @get(
-        "/schemas/{schema_name:str}/{table_name:str}/status/",
-        mcp_resource="table_status",
-        mcp_resource_template="goe://schemas/{schema_name}/{table_name}/status",
-        mcp_resource_description="Offload status report for a single frontend table.",
-        mcp_resource_mime_type="application/json",
+    @get("/schemas/{schema_name:str}/{table_name:str}/status/")
+    @mcp_resource(
+        "goe://schemas/{schema_name}/{table_name}/status",
+        name="table_status",
+        description="Offload status report for a single frontend table.",
+        mime_type="application/json",
     )
     async def read_table_status(
         self,
@@ -251,12 +238,12 @@ class GOEResourcesController(SecureController):
         """Return goe://schemas/{schema_name}/{table_name}/status templated resource."""
         return await async_(system_service.get_table_offload_status)(schema_name, table_name)
 
-    @get(
-        "/schemas/{schema_name:str}/{table_name:str}/drift/",
-        mcp_resource="table_drift",
-        mcp_resource_template="goe://schemas/{schema_name}/{table_name}/drift",
-        mcp_resource_description="Schema drift comparison between frontend and backend table columns.",
-        mcp_resource_mime_type="application/json",
+    @get("/schemas/{schema_name:str}/{table_name:str}/drift/")
+    @mcp_resource(
+        "goe://schemas/{schema_name}/{table_name}/drift",
+        name="table_drift",
+        description="Schema drift comparison between frontend and backend table columns.",
+        mime_type="application/json",
     )
     async def read_table_drift(
         self,
@@ -272,12 +259,12 @@ class GOEResourcesController(SecureController):
             confirmation_gate=confirmation_gate,
         )
 
-    @get(
-        "/schemas/{schema_name:str}/{table_name:str}/metadata/",
-        mcp_resource="table_metadata",
-        mcp_resource_template="goe://schemas/{schema_name}/{table_name}/metadata",
-        mcp_resource_description="Persisted GOE repository offload metadata for a hybrid table.",
-        mcp_resource_mime_type="application/json",
+    @get("/schemas/{schema_name:str}/{table_name:str}/metadata/")
+    @mcp_resource(
+        "goe://schemas/{schema_name}/{table_name}/metadata",
+        name="table_metadata",
+        description="Persisted GOE repository offload metadata for a hybrid table.",
+        mime_type="application/json",
     )
     async def read_table_metadata(
         self,
@@ -296,12 +283,10 @@ class GOEResourcesController(SecureController):
             raise TableMetadataNotFound(schema_name, table_name)
         return schemas.TableOffloadMetadataResponse.from_metadata(metadata)
 
-    @get(
-        "/executions/",
-        mcp_resource_uri="goe://executions",
-    )
+    @get("/executions/")
     @mcp_resource(
-        "command_executions",
+        "goe://executions",
+        name="command_executions",
         description="Recent GOE command executions recorded in the repository.",
         mime_type="application/json",
     )
@@ -318,12 +303,12 @@ class GOEResourcesController(SecureController):
         typed_results = [schemas.CommandExecution.from_item(item) for item in (executions or [])]
         return schemas.CommandExecutions(count=len(typed_results), results=typed_results)
 
-    @get(
-        "/executions/{execution_id:str}/",
-        mcp_resource="command_execution",
-        mcp_resource_template="goe://executions/{execution_id}",
-        mcp_resource_description="Command execution detail and step records by execution_id.",
-        mcp_resource_mime_type="application/json",
+    @get("/executions/{execution_id:str}/")
+    @mcp_resource(
+        "goe://executions/{execution_id}",
+        name="command_execution",
+        description="Command execution detail and step records by execution_id.",
+        mime_type="application/json",
     )
     async def read_execution(
         self,
@@ -337,12 +322,12 @@ class GOEResourcesController(SecureController):
             raise exceptions.CommandExecutionNotFound(execution_id)
         return schemas.CommandExecution.from_item(execution)
 
-    @get(
-        "/executions/{execution_id:str}/log/",
-        mcp_resource="command_execution_log",
-        mcp_resource_template="goe://executions/{execution_id}/log",
-        mcp_resource_description="Bounded command execution log tail by execution_id.",
-        mcp_resource_mime_type="application/json",
+    @get("/executions/{execution_id:str}/log/")
+    @mcp_resource(
+        "goe://executions/{execution_id}/log",
+        name="command_execution_log",
+        description="Bounded command execution log tail by execution_id.",
+        mime_type="application/json",
     )
     async def read_execution_log(
         self,
@@ -370,12 +355,10 @@ class GOEResourcesController(SecureController):
             log_resource_uri=f"goe://executions/{execution_identifier.as_str()}/log",
         )
 
-    @get(
-        "/jobs/",
-        mcp_resource_uri="goe://jobs",
-    )
+    @get("/jobs/")
     @mcp_resource(
-        "offload_jobs",
+        "goe://jobs",
+        name="offload_jobs",
         description="Durable GOE Listener background offload jobs.",
         mime_type="application/json",
     )
@@ -388,12 +371,12 @@ class GOEResourcesController(SecureController):
         results = [schemas.JobStatusResponse.from_record(rec) for rec in records]
         return schemas.JobListResponse(count=len(results), results=results)
 
-    @get(
-        "/jobs/{execution_id:str}/",
-        mcp_resource="offload_job",
-        mcp_resource_template="goe://jobs/{execution_id}",
-        mcp_resource_description="Durable background job record by execution_id.",
-        mcp_resource_mime_type="application/json",
+    @get("/jobs/{execution_id:str}/")
+    @mcp_resource(
+        "goe://jobs/{execution_id}",
+        name="offload_job",
+        description="Durable background job record by execution_id.",
+        mime_type="application/json",
     )
     async def read_job(
         self,

@@ -1,25 +1,25 @@
-# Review Checklist: Litestar Listener, Vertebra Runtime, Durable Jobs, MCP & OpenTelemetry (`LST`)
+# Review Checklist: Native Vertebra Listener, Durable Jobs, MCP & OpenTelemetry (`LST`)
 
-## `LST-01`: Authenticated REST & `POST /mcp` (`x-goe-console-key`)
+## `LST-01`: Authenticated REST & `POST /mcp` via `SecurityPlugin` and Public Exclusions
 
-All `/api/*` and `POST /mcp` routes (including `GOEPromptController` and `GOEResourcesController`) enforce `AUTH_POLICY_OPT_KEY: required('console-key')` when `OFFLOAD_LISTENER_SHARED_TOKEN` is set, leaving only `/api/system/status/`, `/docs`, and `/schema` public.
+`build_security_plugin` (`src/goe/listener/security.py`) configures native Vertebra `SecurityPlugin`, `ListenerIdentitySource`, and sliding-window `RateLimitConfig` (600 requests per 60s) across all `/api/*` and `POST /mcp` routes (including `GOEResourcesController` and `GOEPromptController`). Authentication verifies `x-goe-console-key` or `Authorization: Bearer` in constant time (`hmac.compare_digest`) against `OFFLOAD_LISTENER_SHARED_TOKEN`, plus optional Cloud Run IAP assertions via `IapIdentitySource` when `OFFLOAD_LISTENER_ENABLE_IAP=true` and `OFFLOAD_LISTENER_JWT_AUDIENCE` is set. Only `PUBLIC_EXCLUDE_PATHS` (`/api/system/status`, `/api/system/status/`, `/docs`, `/schema`, `/schema/swagger`, `/schema/openapi.json`, `/health`, `/healthz`, `/readyz`, `/.well-known/mcp.json`) stay public, and `local-anonymous` access applies only when both shared token and IAP are unset.
 
-## `LST-02`: Handler-Level MRTR + HMAC `ConfirmationGate` on Mutating MCP Tools
+## `LST-02`: `AgentPlugin` MCP `2026-07-28`, `ConfirmationGate` & `CacheMCPTaskStore`
 
-Every mutating `@mcp_tool` (`execute_offload`, `reset_offload_metadata`, `apply_schema_sync`, `cancel_offload_job`) validates `require_mcp_confirmation` (`MCPInputRequiredResult` challenge + HMAC-SHA256 `confirmation_token`), while direct HTTP REST `POST` callers remain un-gated and OTel hooks remain purely observational.
+`GOEAgentPlugin` (`src/goe/listener/mcp.py::build_agent_plugin`) exposes Streamable HTTP `POST /mcp`, `/.well-known/mcp.json`, `CacheMCPTaskStore` (`shm://goe-mcp-tasks` with `memory://` fallback), `MCPSkillsConfig` (`FilesystemSkillSource`), and `GOEPromptController`. Every mutating `@mcp_tool` (`execute_offload`, `present_table`, `apply_schema_sync` when `execute=True`, `cancel_offload_job`, `invalidate_listener_cache`) declares `requires_confirmation=True` and enforces `ConfirmationGate` (`MCPInputRequired` MRTR elicitation, Vertebra ticket, or HMAC-SHA256 `confirmation_token`) inside an active `AgentContext`. Direct HTTP REST `POST` callers execute without an extra confirmation round trip, and OTel hooks remain observational.
 
-## `LST-03`: Oracle-Only `OracleJobStore` & Cooperative Cancellation
+## `LST-03`: Oracle `GOE_QUEUE_*` Store, `QueuePlugin`/`GOEWorkerRunner`, `release_job` Drain & Zero Per-HTTP-Worker Background Tasks
 
-Job persistence uses `OracleJobStore` (`src/goe/listener/jobs/store.py`) with `FOR UPDATE SKIP LOCKED` + `cursor.fetchmany(limit)` (never reintroducing `SqliteJobStore` or `litestar-queues`), and `DurableJobWorker` unwinds via `_CooperativeCancelSink` before `mark_cancelled()` releases `GOE_LISTENER_JOBS_ACTIVE_TBL_UQ`.
+Durable jobs persist exclusively in schema-qualified Oracle tables (`GOE_QUEUE_JOBS`, `GOE_QUEUE_LEASES`, `GOE_QUEUE_UNIQUE_KEYS`, and `GOE_LISTENER_ENDPOINTS`) via `GOEOracleQueueStore` and `GOEAsyncOracleQueueStore` (`src/goe/listener/jobs/store.py`) without SQLite or retired queue fallbacks. Claiming uses `SELECT ... FOR UPDATE SKIP LOCKED` with `cursor.fetchmany(limit)`, table exclusivity uses atomic `MERGE INTO` on `GOE_QUEUE_UNIQUE_KEYS`, and lease renewal uses single-round-trip `UPDATE ... RETURNING CANCEL_REQUESTED`. Background jobs run through Vertebra `QueuePlugin`, `QueueService` (`goe.execute_command`), `GOECommandQueueBackend`, and `GOEWorkerRunner` (`src/goe/listener/jobs/worker.py`). HTTP workers constructed by `create_app` must spawn zero per-HTTP-worker background tasks on startup (`vtb run goe.listener.app:create_app --with-workers` or `--worker-only` owns workers). On `SIGTERM`, `LameDuckController` enters drain mode and calls `release_job` so active `claimed` rows return to `ready` without incrementing `ATTEMPT`. On `CANCEL_REQUESTED`, `_CooperativeCancelSink` unwinds `orchestration_lock_for_table` before `mark_job_cancelled` updates `GOE_QUEUE_JOBS` and releases `GOE_QUEUE_UNIQUE_KEYS`.
 
 ## `LST-04`: Dry-Run Preview & `SchemaSyncService` Routing in `ListenerOperationsService`
 
-`ListenerOperationsService` (`src/goe/listener/services/operations.py`) passes `execute: False` in options and `dry_run=True` on gateway constructors (never passing `'dry_run'` into `OffloadOperation` kwargs, which fails `EXPECTED_OFFLOAD_ARGS`), and routes schema evolution through `SchemaSyncService` (`src/goe/sync/differ.py`).
+`ListenerOperationsService` (`src/goe/listener/services/operations.py`) passes `execute: False` in options and `dry_run=True` on gateway constructors (never passing `'dry_run'` into `OffloadOperation` kwargs, which fails `EXPECTED_OFFLOAD_ARGS`). Schema evolution routes through `SchemaSyncService` (`src/goe/sync/differ.py`), and `apply_schema_sync` invalidates matching `ListenerCache` table and schema prefixes.
 
-## `LST-05`: Litestar DI Test Mocking & MCP `ByteReceiveStream` Contract
+## `LST-05`: Native `Vertebra` DI, `runtime.py` Readiness & MCP Stdio Contract
 
-Unit tests inject `job_store` via `create_app(job_store=...)` or patch `goe.listener.app._default_job_store` (never patching `get_job_store` with un-spec'd `MagicMock`, which breaks Litestar's `ParsedSignature.from_fn`), and stdio MCP tests use `anyio.abc.ByteReceiveStream`/`ByteSendStream`.
+`verify_listener_runtime`, `build_server_launch_command`, and `build_worker_launch_command` (`src/goe/listener/runtime.py`) check `vertebra-core>=0.9.0`, `vertebra._vertebra`, bundled `vertebra-server` / `vtb`, and `vertebra.supervisor.run_supervisor` before launching `vtb run goe.listener.app:create_app`. Unit tests override dependencies through `create_app(dependencies={...})` with Vertebra `Provider` / `Provider.value(...)` bindings (using `ListenerCache(cache_url="memory://")` and `make_fake_oracle_job_store()` or patching `goe.listener.app._default_job_store`), never importing retired web or MCP frameworks. Stdio MCP contract tests exercise `vertebra.agent.mcp.run_stdio_server` with async byte-line iterators and `AgentContext`.
 
-## `LST-06`: Zero-Overhead Default `ObservabilityRuntime` & Context Propagation
+## `LST-06`: Zero-Overhead Default `ObservabilityRuntime`, `ListenerTelemetryPlugin` & Context Propagation
 
-When `GOE_OTEL_ENABLED=false`, `src/goe/observability/` performs zero `opentelemetry.sdk` imports and zero span allocations; background worker threads propagate context via `submit_with_context` / `run_bounded`.
+When `GOE_OTEL_ENABLED=false`, `src/goe/observability/` performs zero `opentelemetry.sdk` imports and zero span allocations, and `build_listener_otel_plugin` (`src/goe/listener/telemetry.py`) returns `None`. When enabled, `ListenerTelemetryPlugin` (`vertebra.telemetry.TelemetryPlugin`) bridges W3C `traceparent`, HTTP `SERVER` spans, and `http.server.request.duration` while excluding `/api/system/status` and `/api/system/status/`. `GOEAgentPlugin` records `goe.mcp.tool.<tool_name>` spans, and background worker threads propagate context via `submit_with_context` / `run_bounded`.

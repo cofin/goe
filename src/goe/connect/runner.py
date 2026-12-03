@@ -12,11 +12,13 @@ from functools import partial
 from getpass import getuser
 from pathlib import Path
 
+from vertebra.db.adapters.duckdb import DuckDBConfig
+
 from goe.config.settings import GOESettings
 from goe.connect.models import CheckCategory, CheckDetail, CheckResult, ConnectivityReport
 from goe.typing import FrozenBaseStruct
 from goe.util.concurrency import run_bounded
-from goe.util.module_loader import module_available
+from goe.util.module_loader import import_optional, module_available
 from goe.util.string_utils import unsurround
 from goe.util.subprocess_utils import run_checked_cmd
 
@@ -148,21 +150,53 @@ class ConnectRunner:
         return probes
 
     def _probe_duckdb_transport(self) -> CheckResult:
-        """Verify DuckDB 2.0 module availability."""
+        """Verify vertebra._duckdb availability and execute an in-memory DuckDB runtime probe."""
         started = time.perf_counter()
-        if not module_available("duckdb"):
+        if not module_available("vertebra._duckdb"):
             return CheckResult(
                 name="DuckDB 2.0 transport runtime",
                 category="transport",
                 status="failed",
                 duration_ms=(time.perf_counter() - started) * 1000.0,
-                message="duckdb package is not installed",
+                message="vertebra._duckdb extension is not installed",
             )
+        duckdb_mod = import_optional("vertebra._duckdb")
+        if duckdb_mod is None or not hasattr(duckdb_mod, "SyncDuckDBClient"):
+            return CheckResult(
+                name="DuckDB 2.0 transport runtime",
+                category="transport",
+                status="failed",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                message="vertebra._duckdb extension could not be imported",
+            )
+        duckdb_cfg = DuckDBConfig(database=":memory:")
+        client = duckdb_mod.SyncDuckDBClient(
+            duckdb_cfg.resolved_path(),
+            read_only=duckdb_cfg.read_only,
+            max_connections=1,
+            threads=1,
+        )
+        try:
+            probe_val = client.fetch_value("SELECT 1")
+            if probe_val != 1:
+                return CheckResult(
+                    name="DuckDB 2.0 transport runtime",
+                    category="transport",
+                    status="failed",
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    message=f"Unexpected DuckDB probe result: {probe_val!r}",
+                )
+            version_raw = client.fetch_value("SELECT version()")
+            engine_version = str(version_raw or "").strip().lstrip("vV")
+        finally:
+            client.close()
+        details = (CheckDetail(label="version", value=engine_version),) if engine_version else ()
         return CheckResult(
             name="DuckDB 2.0 transport runtime",
             category="transport",
             status="passed",
             duration_ms=(time.perf_counter() - started) * 1000.0,
+            details=details,
         )
 
     def _probe_ssh_host(self, host: str) -> CheckResult:

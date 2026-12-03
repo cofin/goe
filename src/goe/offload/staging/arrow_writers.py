@@ -4,6 +4,7 @@
 """Streaming Arrow-to-Parquet (DuckDB 2.0) and Arrow-to-Avro staging writers."""
 
 import base64
+import itertools
 import uuid
 from collections.abc import Iterator, Sequence
 from decimal import Decimal
@@ -14,7 +15,13 @@ import pyarrow as pa
 
 from goe.offload.schema.column_spec import ColumnDialect, ColumnSpec
 from goe.offload.transport.arrow_extractor import ArrowExtractionConfig, OracleArrowStreamExtractor
-from goe.offload.transport.duckdb.engine import DuckDBEngine, DuckDBSessionConfig, build_cast_projection
+from goe.offload.transport.duckdb.engine import (
+    DUCKDB_PARQUET_CAST_TYPES,
+    DuckDBClientError,
+    DuckDBEngine,
+    DuckDBSessionConfig,
+    build_cast_projection,
+)
 from goe.offload.transport.duckdb.parquet_writer import (
     DuckDBParquetWriter,
     ParquetWriteOptions,
@@ -36,7 +43,7 @@ _fastavro = import_optional("fastavro")
 
 
 class ArrowParquetStagingWriter:
-    """Streams a pyarrow.RecordBatchReader through a DuckDBEngine cursor into Parquet files."""
+    """Streams a pyarrow.RecordBatchReader through SyncDuckDBClient.load_from_arrow into Parquet files."""
 
     def __init__(
         self,
@@ -74,7 +81,7 @@ class ArrowParquetStagingWriter:
         staging_columns: Sequence[ColumnSpec] | str | Path | None = None,
         target_uri: str | Path = "",
     ) -> StagedFileManifest:
-        """Register reader on a cursor, stream COPY ... TO (FORMAT PARQUET), and always unregister."""
+        """Stream reader into a temporary DuckDB staging table, emit Parquet, and always drop the table."""
         if isinstance(staging_columns, (str, Path)) and not target_uri:
             resolved_uri = str(staging_columns)
             effective_columns: Sequence[ColumnSpec] = self._staging_columns
@@ -85,23 +92,42 @@ class ArrowParquetStagingWriter:
                 if isinstance(staging_columns, Sequence) and not isinstance(staging_columns, (str, bytes))
                 else self._staging_columns
             )
-        view_name = f"goe_arrow_batch_{uuid.uuid4().hex}"
-        cast_projection = build_cast_projection(effective_columns)
+        table_name = f"goe_arrow_stage_{uuid.uuid4().hex}"
+        cast_projection = _build_arrow_parquet_projection(effective_columns, reader.schema)
         owns_engine = self._engine is None
         engine = self._engine or DuckDBEngine(DuckDBSessionConfig(execution_key=uuid.uuid4().hex[:12]))
         if owns_engine:
             engine.open()
         try:
-            with engine.cursor() as cursor:
-                registered = False
+            client = engine.client
+            if client is None:
+                raise RuntimeError("DuckDBEngine session is not open")
+            primary_error = False
+            try:
+                batch_iter = iter(reader)
+                first_batch = _next_non_empty_batch(batch_iter)
+                if first_batch is None:
+                    client.execute(_build_empty_stage_table_ddl(table_name, reader.schema, effective_columns))
+                else:
+                    non_empty_tail = (b for b in batch_iter if b.num_rows > 0)
+                    stream_reader = pa.RecordBatchReader.from_batches(
+                        reader.schema,
+                        itertools.chain((first_batch,), non_empty_tail),
+                    )
+                    client.load_from_arrow(table_name, stream_reader)
+                with engine.cursor() as cursor:
+                    return self._writer.write_relation(
+                        cursor, f"SELECT {cast_projection} FROM {table_name}", resolved_uri
+                    )
+            except BaseException:
+                primary_error = True
+                raise
+            finally:
                 try:
-                    cursor.register(view_name, reader)
-                    registered = True
-                    relation_sql = f"SELECT {cast_projection} FROM {view_name}"
-                    return self._writer.write_relation(cursor, relation_sql, resolved_uri)
-                finally:
-                    if registered:
-                        cursor.unregister(view_name)
+                    client.execute(f"DROP TABLE IF EXISTS {table_name};")
+                except DuckDBClientError:
+                    if not primary_error:
+                        raise
         finally:
             if owns_engine:
                 engine.close()
@@ -253,6 +279,123 @@ class ArrowAvroStagingWriter:
             else:
                 out[key] = val
         return out
+
+
+def _next_non_empty_batch(batch_iter: Iterator[pa.RecordBatch]) -> pa.RecordBatch | None:
+    """Return the first RecordBatch in batch_iter with at least one row, or None when empty."""
+    for batch in batch_iter:
+        if batch.num_rows > 0:
+            return batch
+    return None
+
+
+def _arrow_type_to_duckdb_type(dtype: pa.DataType) -> str:
+    """Map a PyArrow DataType to its corresponding DuckDB SQL column type."""
+    if pa.types.is_boolean(dtype):
+        return "BOOLEAN"
+    if pa.types.is_int8(dtype):
+        return "TINYINT"
+    if pa.types.is_int16(dtype):
+        return "SMALLINT"
+    if pa.types.is_int32(dtype):
+        return "INTEGER"
+    if pa.types.is_int64(dtype):
+        return "BIGINT"
+    if pa.types.is_uint8(dtype):
+        return "UTINYINT"
+    if pa.types.is_uint16(dtype):
+        return "USMALLINT"
+    if pa.types.is_uint32(dtype):
+        return "UINTEGER"
+    if pa.types.is_uint64(dtype):
+        return "UBIGINT"
+    if pa.types.is_float16(dtype) or pa.types.is_float32(dtype):
+        return "FLOAT"
+    if pa.types.is_float64(dtype):
+        return "DOUBLE"
+    if pa.types.is_decimal(dtype):
+        precision = int(dtype.precision)
+        scale = int(dtype.scale)
+        if precision <= 38:
+            return f"DECIMAL({precision}, {scale})"
+        return "VARCHAR"
+    if pa.types.is_date(dtype):
+        return "DATE"
+    if pa.types.is_time(dtype):
+        return "TIME"
+    if pa.types.is_timestamp(dtype):
+        if dtype.tz:
+            return "TIMESTAMPTZ"
+        unit = getattr(dtype, "unit", "us")
+        if unit == "ns":
+            return "TIMESTAMP_NS"
+        if unit == "ms":
+            return "TIMESTAMP_MS"
+        if unit == "s":
+            return "TIMESTAMP_S"
+        return "TIMESTAMP"
+    if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype) or pa.types.is_fixed_size_binary(dtype):
+        return "BLOB"
+    return "VARCHAR"
+
+
+def _build_empty_stage_table_ddl(
+    table_name: str,
+    arrow_schema: pa.Schema,
+    effective_columns: Sequence[ColumnSpec],
+) -> str:
+    """Build CREATE TABLE DDL for a 0-row staging table matching arrow_schema and effective_columns."""
+    spec_by_name = {(col.staging_file_column_name or col.name): col for col in effective_columns}
+    column_defs: list[str] = []
+    if len(arrow_schema) > 0:
+        for field in arrow_schema:
+            col_spec = spec_by_name.get(field.name)
+            if col_spec is not None and col_spec.data_type in DUCKDB_PARQUET_CAST_TYPES:
+                duckdb_type = DUCKDB_PARQUET_CAST_TYPES[col_spec.data_type]
+            else:
+                duckdb_type = _arrow_type_to_duckdb_type(field.type)
+            nullable = field.nullable if col_spec is None or col_spec.nullable is None else bool(col_spec.nullable)
+            escaped = field.name.replace('"', '""')
+            null_clause = "" if nullable else " NOT NULL"
+            column_defs.append(f'"{escaped}" {duckdb_type}{null_clause}')
+    else:
+        for col in effective_columns:
+            duckdb_type = DUCKDB_PARQUET_CAST_TYPES.get(col.data_type, "VARCHAR")
+            col_name = (col.staging_file_column_name or col.name).replace('"', '""')
+            null_clause = " NOT NULL" if col.nullable is False else ""
+            column_defs.append(f'"{col_name}" {duckdb_type}{null_clause}')
+    if not column_defs:
+        column_defs.append('"__empty" VARCHAR')
+    return f"CREATE TABLE {table_name} ({', '.join(column_defs)});"
+
+
+def _build_arrow_parquet_projection(effective_columns: Sequence[ColumnSpec], arrow_schema: pa.Schema) -> str:
+    """Build a SELECT projection preserving target DuckDB types and Parquet column nullability."""
+    if effective_columns:
+        build_cast_projection(effective_columns)
+        field_nullable = {field.name: bool(field.nullable) for field in arrow_schema}
+        expressions: list[str] = []
+        for column in effective_columns:
+            duckdb_type = DUCKDB_PARQUET_CAST_TYPES[column.data_type]
+            raw_name = column.staging_file_column_name or column.name
+            escaped = raw_name.replace('"', '""')
+            cast_expr = f'CAST("{escaped}" AS {duckdb_type})'
+            nullable = field_nullable.get(raw_name, True) if column.nullable is None else bool(column.nullable)
+            if nullable:
+                expressions.append(f'CASE WHEN "{escaped}" IS NULL THEN NULL ELSE {cast_expr} END AS "{escaped}"')
+            else:
+                expressions.append(f'{cast_expr} AS "{escaped}"')
+        return ", ".join(expressions)
+    if len(arrow_schema) > 0:
+        schema_exprs: list[str] = []
+        for field in arrow_schema:
+            escaped = field.name.replace('"', '""')
+            if field.nullable:
+                schema_exprs.append(f'CASE WHEN "{escaped}" IS NULL THEN NULL ELSE "{escaped}" END AS "{escaped}"')
+            else:
+                schema_exprs.append(f'"{escaped}"')
+        return ", ".join(schema_exprs)
+    return "*"
 
 
 def _normalize_base64_column_names(base64_columns: Sequence[Any] | None) -> frozenset[str]:

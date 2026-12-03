@@ -1,14 +1,18 @@
 # SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Behavioral unit tests for DuckDBSessionConfig and DuckDBEngine over SQLSpec DuckDBConfig."""
+"""Behavioral unit tests for DuckDBSessionConfig and DuckDBEngine over vertebra._duckdb."""
 
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import duckdb
 import pytest
+from vertebra._duckdb import DatabaseError as NativeDuckDBDatabaseError
+from vertebra._duckdb import SyncDuckDBClient, SyncDuckDBCursor
+from vertebra.db import OperationalError
+from vertebra.db.adapters.duckdb import DuckDBSecretConfig
+from vertebra.storage import SyncGcsBearerSecretProvider
 
 from goe.offload.schema.column_spec import (
     PARQUET_TYPE_BINARY,
@@ -32,6 +36,39 @@ from goe.offload.transport.duckdb import (
     verify_batch_scn_invariant,
     verify_duckdb_version,
 )
+from goe.offload.transport.duckdb.engine import DuckDBClientError
+
+
+class _FakeGcpTokenCache:
+    """In-memory SyncGcpTokenCache stand-in exercising SyncGcsBearerSecretProvider rotation."""
+
+    def __init__(self, initial_token: str) -> None:
+        self._token = initial_token
+        self.generation = 1
+        self._refresh_due = False
+        self.get_token_calls = 0
+
+    def needs_refresh(self) -> bool:
+        """Return True when the current access token is due for rotation."""
+        return self._refresh_due
+
+    def invalidate(self, failed_generation: int) -> None:
+        """Mark the cached token stale when the active generation is rejected."""
+        if failed_generation == self.generation:
+            self._refresh_due = True
+
+    def get_token(self) -> SimpleNamespace:
+        """Return a token snapshot and advance generation when refreshing."""
+        self.get_token_calls += 1
+        if self._refresh_due:
+            self.generation += 1
+            self._refresh_due = False
+        return SimpleNamespace(access_token=self._token)
+
+    def rotate_token(self, next_token: str) -> None:
+        """Stage a new bearer token and flag the cache for refresh."""
+        self._token = next_token
+        self._refresh_due = True
 
 
 def test_duckdb_session_config_clamps_memory_and_threads_to_cgroup_quota() -> None:
@@ -52,34 +89,48 @@ def test_duckdb_session_config_clamps_memory_and_threads_to_cgroup_quota() -> No
     assert cfg.allow_unsigned_extensions is False
 
 
-def test_duckdb_engine_initializes_sqlspec_config_and_session_pragmas(tmp_path: Path) -> None:
-    """DuckDBEngine.open builds DuckDBConfig, loads parquet/httpfs before metadata cache, and yields cursors."""
+def test_duckdb_engine_opens_sync_duckdb_client_without_sqlspec_config(tmp_path: Path) -> None:
+    """DuckDBEngine.open opens SyncDuckDBClient on :memory:goe_k1, sets pragmas, and omits _sqlspec_config."""
     cfg = DuckDBSessionConfig(
-        execution_key="exec02",
+        execution_key="k1",
         parallelism=2,
         memory_limit_override="512MiB",
         threads_override=2,
         temp_directory=str(tmp_path),
     )
     engine = DuckDBEngine(cfg)
-    conn = engine.open()
-    try:
-        assert engine.sqlspec_config is not None
-        conn_cfg = engine.sqlspec_config.connection_config
-        assert conn_cfg["database"] == ":memory:goe_exec02"
-        assert "allow_unsigned_extensions" not in conn_cfg
+    assert not hasattr(engine, "_sqlspec_config")
+    assert not hasattr(engine, "sqlspec_config")
 
-        row_cache = conn.execute("SELECT current_setting('parquet_metadata_cache')").fetchone()
-        row_order = conn.execute("SELECT current_setting('preserve_insertion_order')").fetchone()
-        assert row_cache is not None and row_cache[0] is True
-        assert row_order is not None and row_order[0] is False
+    client = engine.open()
+    try:
+        assert isinstance(client, SyncDuckDBClient)
+        assert engine.client is client
+        assert client.database == ":memory:goe_k1"
+        assert not hasattr(engine, "_sqlspec_config")
+        assert not hasattr(engine, "sqlspec_config")
 
         with engine.cursor() as cur1, engine.cursor() as cur2:
+            assert isinstance(cur1, SyncDuckDBCursor)
+            assert isinstance(cur2, SyncDuckDBCursor)
             assert cur1 is not cur2
+            row_cache = cur1.execute("SELECT current_setting('parquet_metadata_cache')").fetchone()
+            row_order = cur1.execute("SELECT current_setting('preserve_insertion_order')").fetchone()
+            row_mem = cur1.execute("SELECT current_setting('memory_limit')").fetchone()
+            row_threads = cur1.execute("SELECT current_setting('threads')").fetchone()
+            assert row_cache == (True,)
+            assert row_order == (False,)
+            assert row_mem == ("512.0 MiB",)
+            assert row_threads == (2,)
             assert cur1.execute("SELECT 42").fetchone() == (42,)
             assert cur2.execute("SELECT 99").fetchone() == (99,)
     finally:
         engine.close()
+
+    assert engine.client is None
+    with pytest.raises(RuntimeError, match="not open"):
+        with engine.cursor():
+            pass
 
 
 def test_duckdb_engine_loads_preseeded_oracle_extension_before_community_install() -> None:
@@ -89,14 +140,14 @@ def test_duckdb_engine_loads_preseeded_oracle_extension_before_community_install
         extension_directory="/opt/goe/duckdb_extensions",
         extension_repository="community",
     )
-    preseeded_conn = MagicMock()
-    load_oracle_extension(preseeded_conn, cfg)
-    preseeded_conn.execute.assert_called_once_with("LOAD oracle;")
+    preseeded_client = MagicMock(spec=SyncDuckDBClient)
+    load_oracle_extension(preseeded_client, cfg)
+    preseeded_client.execute.assert_called_once_with("LOAD oracle;")
 
-    fallback_conn = MagicMock()
-    fallback_conn.execute.side_effect = [duckdb.IOException("not pre-seeded"), None, None]
-    load_oracle_extension(fallback_conn, cfg)
-    assert [c.args[0] for c in fallback_conn.execute.call_args_list] == [
+    fallback_client = MagicMock(spec=SyncDuckDBClient)
+    fallback_client.execute.side_effect = [OperationalError("not pre-seeded"), 0, 0]
+    load_oracle_extension(fallback_client, cfg)
+    assert [c.args[0] for c in fallback_client.execute.call_args_list] == [
         "LOAD oracle;",
         "INSTALL oracle FROM community;",
         "LOAD oracle;",
@@ -107,57 +158,170 @@ def test_duckdb_engine_loads_preseeded_oracle_extension_before_community_install
         extension_path="/opt/goe/oracle.duckdb_extension",
     )
     assert local_cfg.allow_unsigned_extensions is True
-    local_conn = MagicMock()
-    load_oracle_extension(local_conn, local_cfg)
-    local_conn.execute.assert_called_once_with("LOAD '/opt/goe/oracle.duckdb_extension';")
+    local_client = MagicMock(spec=SyncDuckDBClient)
+    load_oracle_extension(local_client, local_cfg)
+    local_client.execute.assert_called_once_with("LOAD '/opt/goe/oracle.duckdb_extension';")
 
 
-def test_duckdb_engine_creates_and_rotates_gcs_s3_and_azure_temporary_secrets(tmp_path: Path) -> None:
-    """configure_cloud_secret executes CREATE OR REPLACE TEMPORARY SECRET for GCS, S3, and Azure."""
+@pytest.mark.parametrize(
+    ("spec", "expected_sql"),
+    [
+        (
+            CloudStorageSecretSpec(scheme="gs", bearer_token="tok'1"),
+            "CREATE OR REPLACE TEMPORARY SECRET goe_gcs (TYPE gcs, BEARER_TOKEN 'tok''1');",
+        ),
+        (
+            CloudStorageSecretSpec(scheme="gs", bearer_token="tok2"),
+            "CREATE OR REPLACE TEMPORARY SECRET goe_gcs (TYPE gcs, BEARER_TOKEN 'tok2');",
+        ),
+        (
+            CloudStorageSecretSpec(
+                scheme="s3",
+                key_id="AKIA123",
+                secret="sec'ret",
+                session_token="sess123",
+                region="us-east-1",
+            ),
+            (
+                "CREATE OR REPLACE TEMPORARY SECRET goe_s3 "
+                "(TYPE s3, KEY_ID 'AKIA123', SECRET 'sec''ret', SESSION_TOKEN 'sess123', REGION 'us-east-1');"
+            ),
+        ),
+        (
+            CloudStorageSecretSpec(
+                scheme="s3a",
+                key_id="AKIA456",
+                secret="secret456",
+                region="eu-west-1",
+            ),
+            "CREATE OR REPLACE TEMPORARY SECRET goe_s3 (TYPE s3, KEY_ID 'AKIA456', SECRET 'secret456', REGION 'eu-west-1');",
+        ),
+        (
+            CloudStorageSecretSpec(
+                scheme="az",
+                connection_string="DefaultEndpointsProtocol=https;AccountName=acct;",
+                account_name="acct",
+            ),
+            (
+                "CREATE OR REPLACE TEMPORARY SECRET goe_azure "
+                "(TYPE azure, CONNECTION_STRING 'DefaultEndpointsProtocol=https;AccountName=acct;', ACCOUNT_NAME 'acct');"
+            ),
+        ),
+    ],
+)
+def test_duckdb_engine_creates_and_rotates_gcs_s3_and_azure_temporary_secrets(
+    tmp_path: Path,
+    spec: CloudStorageSecretSpec,
+    expected_sql: str,
+) -> None:
+    """configure_cloud_secret builds DuckDBSecretConfig and executes CREATE OR REPLACE TEMPORARY SECRET."""
     cfg = DuckDBSessionConfig(execution_key="exec05", temp_directory=str(tmp_path))
     engine = DuckDBEngine(cfg)
-    mock_conn = MagicMock()
+    mock_client = MagicMock(spec=SyncDuckDBClient)
 
-    engine.configure_cloud_secret(
-        CloudStorageSecretSpec(scheme="gs", bearer_token="tok'1"),
-        conn=mock_conn,
-    )
-    engine.configure_cloud_secret(
-        CloudStorageSecretSpec(scheme="gs", bearer_token="tok2"),
-        conn=mock_conn,
-    )
-    engine.configure_cloud_secret(
-        CloudStorageSecretSpec(
-            scheme="s3",
-            key_id="AKIA123",
-            secret="sec'ret",
-            session_token="sess123",
-            region="us-east-1",
-        ),
-        conn=mock_conn,
-    )
-    engine.configure_cloud_secret(
-        CloudStorageSecretSpec(
-            scheme="az",
-            connection_string="DefaultEndpointsProtocol=https;AccountName=acct;",
-            account_name="acct",
-        ),
-        conn=mock_conn,
-    )
+    secret_cfg = engine.configure_cloud_secret(spec, client=mock_client)
+    assert isinstance(secret_cfg, DuckDBSecretConfig)
+    assert DuckDBClientError is NativeDuckDBDatabaseError
+    assert secret_cfg.to_create_secret_sql().startswith("CREATE OR REPLACE TEMPORARY SECRET ")
+    mock_client.execute.assert_called_once_with(expected_sql)
 
-    statements = [c.args[0] for c in mock_conn.execute.call_args_list]
-    assert statements == [
-        "CREATE OR REPLACE TEMPORARY SECRET goe_gcs (TYPE gcs, BEARER_TOKEN 'tok''1');",
-        "CREATE OR REPLACE TEMPORARY SECRET goe_gcs (TYPE gcs, BEARER_TOKEN 'tok2');",
-        (
-            "CREATE OR REPLACE TEMPORARY SECRET goe_s3 "
-            "(TYPE s3, KEY_ID 'AKIA123', SECRET 'sec''ret', SESSION_TOKEN 'sess123', REGION 'us-east-1');"
-        ),
-        (
-            "CREATE OR REPLACE TEMPORARY SECRET goe_azure "
-            "(TYPE azure, CONNECTION_STRING 'DefaultEndpointsProtocol=https;AccountName=acct;', ACCOUNT_NAME 'acct');"
-        ),
-    ]
+
+def test_duckdb_engine_auto_refreshes_gcs_secret_with_bearer_secret_provider(tmp_path: Path) -> None:
+    """CloudStorageSecretSpec with SyncGcsBearerSecretProvider provisions and rotates temporary GCS secrets."""
+    fake_cache = _FakeGcpTokenCache("tok'initial")
+    provider = SyncGcsBearerSecretProvider(fake_cache)  # type: ignore[arg-type]
+    spec = CloudStorageSecretSpec(scheme="gs", secret_provider=provider)
+    secret_cfg = spec.to_secret_config()
+    assert isinstance(secret_cfg, DuckDBSecretConfig)
+    assert secret_cfg.name == "goe_gcs"
+    assert secret_cfg.secret_type == "gcs"
+    assert secret_cfg.value_provider is provider
+
+    engine = DuckDBEngine(DuckDBSessionConfig(execution_key="gcs_dyn", temp_directory=str(tmp_path)))
+    with patch.object(CloudStorageSecretSpec, "to_secret_config", wraps=spec.to_secret_config) as spy_secret_cfg:
+        engine.open(cloud_secret=spec)
+    assert spy_secret_cfg.call_count == 1
+    try:
+        assert fake_cache.get_token_calls == 1
+        with engine.cursor() as cur:
+            rows = cur.execute("SELECT name, type, persistent FROM duckdb_secrets() WHERE name = 'goe_gcs'").fetchall()
+            assert rows == [("goe_gcs", "gcs", False)]
+        assert fake_cache.get_token_calls == 1
+
+        fake_cache.rotate_token("tok_rotated_v2")
+        with engine.cursor() as cur:
+            rows = cur.execute("SELECT name, type, persistent FROM duckdb_secrets() WHERE name = 'goe_gcs'").fetchall()
+            assert rows == [("goe_gcs", "gcs", False)]
+        assert fake_cache.get_token_calls == 2
+        assert fake_cache.generation == 2
+    finally:
+        engine.close()
+
+    mock_engine = DuckDBEngine(DuckDBSessionConfig(execution_key="gcs_empty", temp_directory=str(tmp_path)))
+    mock_client = MagicMock(spec=SyncDuckDBClient)
+    with pytest.raises(ValueError, match="bearer_token"):
+        mock_engine.configure_cloud_secret(CloudStorageSecretSpec(scheme="gs"), client=mock_client)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "error_message"),
+    [
+        ("paren_401", "HTTP Error: Unable to connect to GCS (HTTP 401)"),
+        ("paren_403", "HTTP Error: Unable to connect to GCS (HTTP 403)"),
+        ("unparen_401", "HTTP Error: HTTP 401 Unauthorized while reading gs://bucket/part-0.parquet"),
+        ("http2_403", "IO Error: HTTP/2 403 Forbidden from storage.googleapis.com"),
+        ("status_code_401", "IO Error: remote server returned status code: 401"),
+        ("bare_403_forbidden", "IO Error: request failed with 403 Forbidden"),
+    ],
+)
+def test_duckdb_engine_invalidates_credentials_on_http_401_403_and_rotates(
+    tmp_path: Path,
+    case_id: str,
+    error_message: str,
+) -> None:
+    """HTTP 401/403 DuckDBClientError messages inside cursor() invalidate the tracked generation and rotate."""
+    fake_cache = _FakeGcpTokenCache("tok-initial")
+    provider = SyncGcsBearerSecretProvider(fake_cache)  # type: ignore[arg-type]
+    spec = CloudStorageSecretSpec(scheme="gs", secret_provider=provider)
+    engine = DuckDBEngine(DuckDBSessionConfig(execution_key=f"gcs_rej_{case_id}", temp_directory=str(tmp_path)))
+    engine.open(cloud_secret=spec)
+    try:
+        assert fake_cache.get_token_calls == 1
+        with pytest.raises(OperationalError, match="HTTP 500"):
+            with engine.cursor():
+                raise OperationalError("HTTP Error: Server failed (HTTP 500)")
+        assert fake_cache.needs_refresh() is False
+
+        with pytest.raises(OperationalError):
+            with engine.cursor():
+                raise OperationalError(error_message)
+        assert fake_cache.needs_refresh() is True
+
+        with engine.cursor() as cur:
+            assert cur.execute("SELECT 1").fetchone() == (1,)
+        assert fake_cache.get_token_calls == 2
+        assert fake_cache.generation == 2
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    ("installed_version", "should_pass"),
+    [
+        ("2.0.0-dev123", True),
+        ("2.0.0-abcdef", True),
+        ("2.1.0-rc1", True),
+        ("1.9.9-dev456", False),
+    ],
+)
+def test_verify_duckdb_version_strips_dev_suffix(installed_version: str, should_pass: bool) -> None:
+    """verify_duckdb_version strips trailing -... dev suffixes identically to duckdb_availability."""
+    with patch("goe.offload.transport.duckdb.engine.duckdb_engine_version", return_value=installed_version):
+        if should_pass:
+            verify_duckdb_version("2.0.0")
+        else:
+            with pytest.raises(RuntimeError, match=r"DuckDB >= 2\.0\.0"):
+                verify_duckdb_version("2.0.0")
 
 
 def test_parse_ezconnect_and_attach_oracle_supports_wallet_and_tns() -> None:
@@ -167,21 +331,21 @@ def test_parse_ezconnect_and_attach_oracle_supports_wallet_and_tns() -> None:
     )
     assert parse_ezconnect_dsn("PRODDB_TNS") is None
 
-    conn = MagicMock()
+    client = MagicMock(spec=SyncDuckDBClient)
     attach_oracle(
-        conn,
+        client,
         user="goe_app",
         password="pa'ss",
         dsn="db.example.com:1521/FREEPDB1",
     )
     attach_oracle(
-        conn,
+        client,
         user=None,
         password=None,
         dsn="PRODDB_TNS",
         wallet_path="/opt/oracle/wallet",
     )
-    statements = [c.args[0] for c in conn.execute.call_args_list]
+    statements = [c.args[0] for c in client.execute.call_args_list]
     assert statements[0] == (
         "CREATE OR REPLACE TEMPORARY SECRET goe_ora_secret "
         "(TYPE oracle, HOST 'db.example.com', PORT 1521, SERVICE 'FREEPDB1', USER 'goe_app', PASSWORD 'pa''ss');"
@@ -206,13 +370,14 @@ def test_cast_projection_and_scn_invariant(tmp_path: Path) -> None:
     projection = build_cast_projection(columns)
     assert 'CAST("RAW_COL" AS BLOB) AS "RAW_COL"' in projection
     target = tmp_path / "part-00000.parquet"
-    conn = duckdb.connect()
-    source = (
-        'SELECT 1 AS "ID", 2 AS "QTY", \'12.50\' AS "AMOUNT", '
-        '0.5 AS "RATIO", \'true\' AS "FLAG", \'\\xDEADBEEF\'::BLOB AS "RAW_COL"'
-    )
-    conn.execute(f"COPY (SELECT {projection} FROM ({source})) TO '{target}' (FORMAT PARQUET)")
-    types = dict(conn.execute(f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM '{target}')").fetchall())
+    with SyncDuckDBClient(":memory:") as client:
+        source = (
+            'SELECT 1 AS "ID", 2 AS "QTY", \'12.50\' AS "AMOUNT", '
+            '0.5 AS "RATIO", \'true\' AS "FLAG", \'\\xDEADBEEF\'::BLOB AS "RAW_COL"'
+        )
+        client.execute(f"COPY (SELECT {projection} FROM ({source})) TO '{target}' (FORMAT PARQUET)")
+        rows, _ = client.fetch_rows(f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM '{target}')")
+        types = dict(rows)
     assert types == {
         "ID": "BIGINT",
         "QTY": "INTEGER",
@@ -226,6 +391,8 @@ def test_cast_projection_and_scn_invariant(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="AS OF SCN 42"):
         verify_batch_scn_invariant('SELECT 1 FROM "SH"."SALES"', True, 42)
     verify_duckdb_version("2.0.0")
+    with pytest.raises(RuntimeError, match=r"DuckDB >= 99\.0\.0"):
+        verify_duckdb_version("99.0.0")
 
 
 def _column(name: str, data_type: str, position: int) -> ColumnSpec:

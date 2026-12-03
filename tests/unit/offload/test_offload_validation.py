@@ -3,8 +3,12 @@
 
 """Unit tests for ValidationSqlEngine and CrossDbValidator filter/query construction."""
 
-import pytest
+from typing import Any
 
+import pytest
+from vertebra._duckdb import SyncDuckDBClient
+
+import goe.offload.offload_validation as offload_validation_mod
 from goe.offload.offload_validation import (
     CrossDbValidatorException,
     OffloadValidationException,
@@ -36,16 +40,19 @@ def test_validate_raw_filter_clause_accepts_valid_conditions() -> None:
     assert validate_raw_filter_clause(bind_filter, dialect="oracle") == bind_filter
 
 
-def test_validate_raw_filter_clause_rejects_subquery_and_stacked_sql() -> None:
-    """Verify subquery injection, EXISTS, stacked statements, and disallowed functions are rejected."""
-    for bad_filter in (
+@pytest.mark.parametrize(
+    "bad_filter",
+    [
         "ID = 1 OR (SELECT COUNT(*) FROM user_tables) > 0",
         "ID = 1 OR EXISTS (SELECT 1 FROM dual)",
         "1 = 1; DROP TABLE sales",
         "DBMS_LOCK.SLEEP(5) = 0",
-    ):
-        with pytest.raises((CrossDbValidatorException, PredicateOffloadException)):
-            validate_raw_filter_clause(bad_filter, dialect="oracle")
+    ],
+)
+def test_validate_raw_filter_clause_rejects_subquery_and_stacked_sql(bad_filter: str) -> None:
+    """Verify subquery injection, EXISTS, stacked statements, and disallowed functions are rejected."""
+    with pytest.raises((CrossDbValidatorException, PredicateOffloadException)):
+        validate_raw_filter_clause(bad_filter, dialect="oracle")
 
 
 def test_build_aggregate_query_preserves_hints_scn_and_aliases() -> None:
@@ -75,9 +82,67 @@ def test_combine_validation_filters_wraps_and_simplifies() -> None:
     assert where_sql == "(ID > 10) AND (REGION = 'US')"
 
 
-def test_diff_rows_in_duckdb_returns_differing_source_rows() -> None:
-    """Verify diff_rows_in_duckdb computes in-memory DuckDB EXCEPT diffs over row dicts."""
-    source_rows = [{"P1": "2026-01", "CNT": 100}, {"P1": "2026-02", "CNT": 250}]
-    target_rows = [{"p1": "2026-01", "cnt": 100}, {"p1": "2026-02", "cnt": 249}]
+@pytest.mark.parametrize(
+    ("source_rows", "target_rows", "expected_diffs"),
+    [
+        (
+            [{"P1": "2026-01", "CNT": 100}, {"P1": "2026-02", "CNT": 250}],
+            [{"p1": "2026-01", "cnt": 100}, {"p1": "2026-02", "cnt": 249}],
+            [{"P1": "2026-02", "CNT": "250"}],
+        ),
+        (
+            [
+                {"P1": "2026-01", "CNT": None},
+                {"P1": "2026-02", "CNT": None},
+                {"P1": "2026-03", "CNT": 5},
+            ],
+            [
+                {"p1": "2026-01", "cnt": None},
+                {"p1": "2026-02", "cnt": 10},
+                {"p1": "2026-03", "cnt": None},
+            ],
+            [
+                {"P1": "2026-02", "CNT": None},
+                {"P1": "2026-03", "CNT": "5"},
+            ],
+        ),
+        (
+            [{"p1": "2026-01", "cnt": 0}],
+            [],
+            [{"P1": "2026-01", "CNT": "0"}],
+        ),
+        (
+            [{"OrderId": 1, "TotalAmount": 50}, {"OrderId": 2, "TotalAmount": 75}],
+            [{"orderId": 1, "totalAmount": 50}, {"orderId": 2, "totalAmount": 70}],
+            [{"ORDERID": "2", "TOTALAMOUNT": "75"}],
+        ),
+        ([], [{"P1": "2026-01", "CNT": 100}], []),
+        ([{}], [{"P1": "2026-01"}], []),
+    ],
+)
+def test_diff_rows_in_duckdb_returns_differing_source_rows(
+    source_rows: list[dict[str, Any]],
+    target_rows: list[dict[str, Any]],
+    expected_diffs: list[dict[str, Any]],
+) -> None:
+    """Verify diff_rows_in_duckdb handles NULLs, case normalization, and empty inputs via SyncDuckDBClient."""
     diffs = diff_rows_in_duckdb(source_rows, target_rows)
-    assert diffs == [{"P1": "2026-02", "CNT": "250"}]
+    sorted_diffs = sorted(diffs, key=lambda item: str(item.get("P1", "")))
+    sorted_expected = sorted(expected_diffs, key=lambda item: str(item.get("P1", "")))
+    assert sorted_diffs == sorted_expected
+
+
+def test_diff_rows_in_duckdb_closes_sync_duckdb_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify diff_rows_in_duckdb opens SyncDuckDBClient and closes it in finally."""
+    created_clients: list[SyncDuckDBClient] = []
+
+    def tracking_client(*args: Any, **kwargs: Any) -> SyncDuckDBClient:
+        client = SyncDuckDBClient(*args, **kwargs)
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(offload_validation_mod, "SyncDuckDBClient", tracking_client)
+    diffs = diff_rows_in_duckdb([{"ID": 1, "VAL": None}], [{"id": 1, "val": "other"}])
+    assert diffs == [{"ID": "1", "VAL": None}]
+    assert len(created_clients) == 1
+    assert created_clients[0].closed is True

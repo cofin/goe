@@ -12,6 +12,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+import pytest
+from sqlspec.core import SQL, create_arrow_result
+from vertebra.extensions.sqlspec.adapters.oracle import OracleSyncDriver
 
 from goe.offload.oracle.catalog import (
     OracleColumnMeta,
@@ -45,6 +49,7 @@ class _StubFrontendApi:
         self._snapshot = snapshot
         self._arrow_driver = arrow_driver
         self.snapshot_calls = 0
+        self.adm_actions: list[str] = []
 
     def get_session_context(self) -> OracleSessionContext:
         return OracleSessionContext(
@@ -100,10 +105,12 @@ class _StubFrontendApi:
     @property
     def registry(self) -> Any:
         driver = self._arrow_driver
+        actions = self.adm_actions
 
         class _Reg:
             @contextmanager
-            def adm_session(self) -> Any:
+            def adm_session(self, *, action: str = "adm") -> Any:
+                actions.append(action)
                 yield driver
 
         return _Reg()
@@ -141,10 +148,25 @@ def test_oracle_source_table_literal_parsers_handle_decimals_and_timestamps() ->
 
 
 def test_oracle_source_table_arrow_batch_sampling_for_unknown_number() -> None:
+    """Verify Arrow sampling consumes list[pa.RecordBatch] across multiple columns and folds column casing."""
+
     class _ArrowDriver:
-        def select_to_arrow(self, sql: str, params: Any = None, **kwargs: Any) -> list[Any]:
+        def select_to_arrow(self, sql: str, params: Any = None, **kwargs: Any) -> Any:
+            del params
             assert kwargs.get("return_format") == "batches"
-            return [{"AMOUNT": [Decimal("12.34"), Decimal("-9999.5"), None, Decimal("0")]}]
+            batch_1 = pa.record_batch(
+                {
+                    "amount": [Decimal("12.34"), None],
+                    "tax": [Decimal("0.125"), Decimal("0")],
+                }
+            )
+            batch_2 = pa.record_batch(
+                {
+                    "amount": [Decimal("-9999.5"), Decimal("0")],
+                    "tax": [Decimal("1.5"), None],
+                }
+            )
+            return create_arrow_result(SQL(sql), data=[batch_1, batch_2])
 
     snap = _sample_snapshot()
     api = _StubFrontendApi(snap, arrow_driver=_ArrowDriver())
@@ -157,8 +179,9 @@ def test_oracle_source_table_arrow_batch_sampling_for_unknown_number() -> None:
     )
 
     amount_col = ColumnSpec(ColumnDialect.ORACLE, "AMOUNT", ORACLE_TYPE_NUMBER, nullable="Y")
+    tax_col = ColumnSpec(ColumnDialect.ORACLE, "TAX", ORACLE_TYPE_NUMBER, nullable="Y")
     sampled = table.sample_rdbms_data_types(
-        [amount_col],
+        [amount_col, tax_col],
         data_sample_pct=10,
         data_sample_parallelism=2,
         backend_min_possible_date=datetime.date(1, 1, 1),
@@ -166,9 +189,47 @@ def test_oracle_source_table_arrow_batch_sampling_for_unknown_number() -> None:
         backend_max_decimal_scale=18,
         allow_decimal_scale_rounding=True,
     )
-    assert len(sampled) == 1
+    assert sampled is not None
+    assert len(sampled) == 2
+    assert sampled[0].name == "AMOUNT"
     assert sampled[0].data_precision == 6
     assert sampled[0].data_scale == 2
+    assert sampled[1].name == "TAX"
+    assert sampled[1].data_precision == 4
+    assert sampled[1].data_scale == 3
+    assert api.adm_actions == ["arrow_sample_probe", "arrow_sample"]
+
+
+@pytest.mark.parametrize(
+    ("return_format", "expected_type", "expected_len"),
+    [
+        ("table", pa.Table, 3),
+        ("batch", pa.RecordBatch, 2),
+        ("batches", list, 3),
+        ("reader", pa.RecordBatchReader, 3),
+    ],
+)
+def test_oracle_sync_driver_select_to_arrow_formats_and_arrow_result_helpers(
+    return_format: Any,
+    expected_type: type[Any],
+    expected_len: int,
+) -> None:
+    """Verify vertebra 0.9.0 select_to_arrow return_format payloads and sqlspec 0.74.3 ArrowResult helpers."""
+    source_table = pa.table({"amount": [1, 2, 3], "tax": [4, 5, 6]})
+
+    class _FakeNativeOracleConn:
+        def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
+            del sql, params
+            return source_table
+
+    driver = OracleSyncDriver(_FakeNativeOracleConn())
+    result = driver.select_to_arrow("SELECT amount, tax FROM sh.sales", return_format=return_format, batch_size=2)
+    assert isinstance(result.data, expected_type)
+    if return_format == "batches":
+        assert len(result.data) == 2
+        assert all(isinstance(batch, pa.RecordBatch) for batch in result.data)
+    assert len(result) == expected_len
+    assert result.column_names == ["amount", "tax"]
 
 
 def _sample_snapshot() -> OracleTableSnapshot:

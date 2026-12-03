@@ -4,10 +4,11 @@
 """Unit tests for shared GOE CLI common options and context extraction."""
 
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import rich_click as click
 from click.testing import CliRunner
+from vertebra.utils.http_client import HttpResponse
 
 from goe.cli.common import common_options, extract_common_options
 from goe.cli.main import cli
@@ -103,12 +104,13 @@ def test_extract_common_options_defaults() -> None:
         assert kwargs == {}
 
 
-@patch("goe.cli.commands.listener.httpx.get")
-def test_listener_status_accepts_trailing_common_options(mock_get) -> None:
+@patch("goe.cli.commands.listener.SyncHttpClient")
+def test_listener_status_accepts_trailing_common_options(mock_client_cls: MagicMock) -> None:
     """Verify goe listener status accepts trailing -v and --no-version-check."""
-    mock_get.return_value.status_code = 200
-    mock_get.return_value.text = '{"status":true}'
+    fake_client = MagicMock()
+    fake_client.request.return_value = HttpResponse(200, content=b'{"status":true}')
+    mock_client_cls.return_value = fake_client
     runner = CliRunner()
     result = runner.invoke(cli, ["listener", "status", "-v", "--no-version-check"])
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "healthy" in result.output.lower()

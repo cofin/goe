@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2016 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Controller package for Litestar GOE Listener."""
+"""Controller package for native Vertebra GOE Listener."""
 
 from __future__ import annotations
 

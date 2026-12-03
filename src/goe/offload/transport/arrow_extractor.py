@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lazy PyCapsule Arrow batch extractor over python-oracledb fetch_df_batches."""
+"""Lazy Arrow batch extractor over vertebra._oracle VTBARROW and python-oracledb fetch_df_batches."""
 
 import base64
 import math
-from collections.abc import Iterator, Sequence
+import weakref
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -131,32 +132,32 @@ class OracleArrowStreamExtractor:
         *,
         source_columns: Sequence[ColumnSpec] = (),
     ) -> pa.RecordBatchReader:
-        """Return a lazy pyarrow.RecordBatchReader streaming batches from conn.fetch_df_batches."""
+        """Return a lazy pyarrow.RecordBatchReader preferring VTBARROW query_arrow with fetch_df_batches/cursor fallback."""
         target_schema = self.build_expected_arrow_schema(staging_columns)
-        df_iter = iter(
-            conn.fetch_df_batches(
-                statement=sql_text,
-                parameters=binds or {},
-                size=self._config.batch_size,
-                fetch_decimals=self._config.fetch_decimals,
+        query_arrow_fn = self._resolve_query_arrow(conn)
+        if query_arrow_fn is not None:
+            return self._extract_from_query_arrow(
+                query_arrow_fn,
+                sql_text,
+                binds,
+                target_schema,
+                source_columns=source_columns,
             )
+        if callable(getattr(conn, "fetch_df_batches", None)):
+            return self._extract_from_df_batches(
+                conn,
+                sql_text,
+                binds,
+                target_schema,
+                source_columns=source_columns,
+            )
+        return self._extract_from_connection_cursor(
+            conn,
+            sql_text,
+            binds,
+            staging_columns,
+            source_columns=source_columns,
         )
-        first_df = next(df_iter, None)
-        if first_df is None:
-            return pa.RecordBatchReader.from_batches(target_schema, iter(()))
-        first_raw_batches = self._batches_from_oracle_df(first_df)
-        first_batches = [
-            self.normalize_batch(batch, target_schema, source_columns=source_columns) for batch in first_raw_batches
-        ]
-        effective_schema = first_batches[0].schema if first_batches else target_schema
-
-        def _batch_generator() -> Iterator[pa.RecordBatch]:
-            yield from first_batches
-            for ora_df in df_iter:
-                for raw_batch in self._batches_from_oracle_df(ora_df):
-                    yield self.normalize_batch(raw_batch, effective_schema, source_columns=source_columns)
-
-        return pa.RecordBatchReader.from_batches(effective_schema, _batch_generator())
 
     def from_cursor(
         self,
@@ -228,6 +229,196 @@ class OracleArrowStreamExtractor:
         return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields))
 
     @staticmethod
+    def _has_defined_attr(obj: Any, attr: str) -> bool:
+        """Return True when ``attr`` is defined on ``obj``'s class or instance dictionary."""
+        return hasattr(type(obj), attr) or attr in getattr(obj, "__dict__", {})
+
+    @classmethod
+    def _resolve_query_arrow(cls, conn: Any) -> Any:
+        """Return a bound ``query_arrow`` callable from ``conn`` or its wrapped client, when present."""
+        candidates: list[Any] = [conn]
+        for wrapper_attr in ("_client", "client", "raw_connection"):
+            if cls._has_defined_attr(conn, wrapper_attr):
+                nested = getattr(conn, wrapper_attr, None)
+                if nested is not None:
+                    candidates.append(nested)
+        for candidate in candidates:
+            if cls._has_defined_attr(candidate, "query_arrow"):
+                fn = getattr(candidate, "query_arrow", None)
+                if callable(fn):
+                    return fn
+        return None
+
+    @staticmethod
+    def _close_arrow_resource(resource: Any) -> None:
+        """Close ``resource`` if it exposes a callable ``close`` hook."""
+        close_fn = getattr(resource, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    @classmethod
+    def _make_idempotent_closer(cls, resource: Any) -> Callable[[], None]:
+        """Return an idempotent zero-argument callback that closes ``resource`` at most once."""
+        closed = False
+
+        def _close_once() -> None:
+            nonlocal closed
+            if not closed:
+                closed = True
+                cls._close_arrow_resource(resource)
+
+        return _close_once
+
+    def _iter_raw_arrow_batches(self, arrow_result: Any) -> Iterator[pa.RecordBatch]:
+        """Yield non-empty raw ``pa.RecordBatch`` items from a ``query_arrow`` return value."""
+        if arrow_result is None:
+            return
+        if isinstance(arrow_result, pa.RecordBatch):
+            if arrow_result.num_rows > 0:
+                yield arrow_result
+            return
+        if isinstance(arrow_result, pa.Table):
+            for batch in arrow_result.to_batches(max_chunksize=self._config.batch_size):
+                if batch.num_rows > 0:
+                    yield batch
+            return
+        if isinstance(arrow_result, pa.RecordBatchReader):
+            for batch in arrow_result:
+                if batch.num_rows > 0:
+                    yield batch
+            return
+        if hasattr(arrow_result, "__arrow_c_stream__"):
+            with pa.RecordBatchReader.from_stream(arrow_result) as stream_reader:
+                for batch in stream_reader:
+                    if batch.num_rows > 0:
+                        yield batch
+            return
+        to_table_fn = getattr(arrow_result, "to_arrow_table", None)
+        if callable(to_table_fn):
+            table = to_table_fn()
+            for batch in table.to_batches(max_chunksize=self._config.batch_size):
+                if batch.num_rows > 0:
+                    yield batch
+            return
+        if isinstance(arrow_result, Iterable):
+            for item in arrow_result:
+                for batch in self._batches_from_oracle_df(item):
+                    if batch.num_rows > 0:
+                        yield batch
+
+    def _extract_from_query_arrow(
+        self,
+        query_arrow_fn: Any,
+        sql_text: str,
+        binds: dict[str, Any] | None,
+        target_schema: pa.Schema,
+        *,
+        source_columns: Sequence[ColumnSpec] = (),
+    ) -> pa.RecordBatchReader:
+        """Stream normalized batches over ``vertebra._oracle`` ``query_arrow`` (`VTBARROW`)."""
+        arrow_result = query_arrow_fn(
+            sql_text,
+            params=binds or {},
+            batch_size=self._config.batch_size,
+        )
+        close_once = self._make_idempotent_closer(arrow_result)
+        try:
+            row_count = getattr(arrow_result, "row_count", None)
+            if isinstance(row_count, int) and not isinstance(row_count, bool) and row_count == 0:
+                close_once()
+                return pa.RecordBatchReader.from_batches(target_schema, iter(()))
+            raw_iter = self._iter_raw_arrow_batches(arrow_result)
+            first_raw = next(raw_iter, None)
+            if first_raw is None:
+                close_once()
+                return pa.RecordBatchReader.from_batches(target_schema, iter(()))
+            first_batch = self.normalize_batch(first_raw, target_schema, source_columns=source_columns)
+            effective_schema = first_batch.schema
+        except BaseException:
+            close_once()
+            raise
+
+        def _vtbarrow_generator() -> Iterator[pa.RecordBatch]:
+            try:
+                yield first_batch
+                for raw_batch in raw_iter:
+                    yield self.normalize_batch(raw_batch, effective_schema, source_columns=source_columns)
+            finally:
+                close_once()
+
+        reader = pa.RecordBatchReader.from_batches(effective_schema, _vtbarrow_generator())
+        weakref.finalize(reader, close_once)
+        return reader
+
+    def _extract_from_df_batches(
+        self,
+        conn: Any,
+        sql_text: str,
+        binds: dict[str, Any] | None,
+        target_schema: pa.Schema,
+        *,
+        source_columns: Sequence[ColumnSpec] = (),
+    ) -> pa.RecordBatchReader:
+        """Stream normalized batches from ``python-oracledb`` ``fetch_df_batches``."""
+        df_iter = iter(
+            conn.fetch_df_batches(
+                statement=sql_text,
+                parameters=binds or {},
+                size=self._config.batch_size,
+                fetch_decimals=self._config.fetch_decimals,
+            )
+        )
+        first_df = next(df_iter, None)
+        if first_df is None:
+            return pa.RecordBatchReader.from_batches(target_schema, iter(()))
+        first_raw_batches = self._batches_from_oracle_df(first_df)
+        first_batches = [
+            self.normalize_batch(batch, target_schema, source_columns=source_columns) for batch in first_raw_batches
+        ]
+        effective_schema = first_batches[0].schema if first_batches else target_schema
+
+        def _batch_generator() -> Iterator[pa.RecordBatch]:
+            yield from first_batches
+            for ora_df in df_iter:
+                for raw_batch in self._batches_from_oracle_df(ora_df):
+                    yield self.normalize_batch(raw_batch, effective_schema, source_columns=source_columns)
+
+        return pa.RecordBatchReader.from_batches(effective_schema, _batch_generator())
+
+    def _extract_from_connection_cursor(
+        self,
+        conn: Any,
+        sql_text: str,
+        binds: dict[str, Any] | None,
+        staging_columns: Sequence[ColumnSpec],
+        *,
+        source_columns: Sequence[ColumnSpec] = (),
+    ) -> pa.RecordBatchReader:
+        """Execute ``sql_text`` on a DB-API cursor and stream batches via ``from_cursor``."""
+        target_schema = self.build_expected_arrow_schema(staging_columns)
+        cursor = conn.cursor()
+        close_once = self._make_idempotent_closer(cursor)
+        try:
+            if binds:
+                cursor.execute(sql_text, binds)
+            else:
+                cursor.execute(sql_text)
+            inner_reader = self.from_cursor(cursor, staging_columns, source_columns=source_columns)
+        except BaseException:
+            close_once()
+            raise
+
+        def _closing_cursor_generator() -> Iterator[pa.RecordBatch]:
+            try:
+                yield from inner_reader
+            finally:
+                close_once()
+
+        reader = pa.RecordBatchReader.from_batches(target_schema, _closing_cursor_generator())
+        weakref.finalize(reader, close_once)
+        return reader
+
+    @staticmethod
     def _batches_from_oracle_df(ora_df: Any) -> list[pa.RecordBatch]:
         """Extract pyarrow RecordBatches from an OracleDataFrame PyCapsule or PyArrow object."""
         if isinstance(ora_df, pa.RecordBatch):
@@ -236,8 +427,8 @@ class OracleArrowStreamExtractor:
             return ora_df.to_batches()
         if isinstance(ora_df, pa.RecordBatchReader):
             return list(ora_df)
-        reader = pa.RecordBatchReader.from_stream(ora_df)
-        return list(reader)
+        with pa.RecordBatchReader.from_stream(ora_df) as reader:
+            return list(reader)
 
     def _needs_python_wrangling(self, field_name: str, src_col: ColumnSpec | None) -> bool:
         """Return True when a column requires base64 decoding or TIMESTAMP WITH LOCAL TIME ZONE dot stripping."""

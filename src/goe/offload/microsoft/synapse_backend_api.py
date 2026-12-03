@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 import traceback
@@ -16,6 +17,7 @@ from typing import Any, ClassVar
 
 import msgspec
 from numpy import datetime64
+from vertebra.extensions.sqlspec.adapters.mssql import AzureEntraTokenProvider
 
 from goe.observability.db import build_db_observability_config
 from goe.offload.backend_api import (
@@ -42,8 +44,9 @@ from goe.offload.hadoop.hive_table_stats import (
 )
 from goe.offload.microsoft.synapse_constants import (
     SYNAPSE_AUTH_MECHANISM_AD_MSI,
+    SYNAPSE_AUTH_MECHANISM_AD_PASSWORD,
     SYNAPSE_AUTH_MECHANISM_AD_SERVICE_PRINCIPAL,
-    SYNAPSE_USER_PASS_AUTH_MECHANISMS,
+    SYNAPSE_AUTH_MECHANISM_SQL_PASSWORD,
 )
 from goe.offload.microsoft.synapse_literal import SynapseLiteral
 from goe.offload.offload_constants import (
@@ -149,38 +152,72 @@ def build_synapse_mssql_config(
     connection_options: Any,
     password_decryptor: Any = None,
 ) -> Any:
-    """Build a pooled SQLSpec MssqlPythonConfig for Azure Synapse connections."""
-    ensure_module("mssql_python", extra="sql_server")
-    mssql_adapter = ensure_module("sqlspec.adapters.mssql_python", extra="sql_server")
+    """Build a pooled Vertebra SQLSpec MSSQLSyncConfig for Azure Synapse connections."""
+    ensure_module("vertebra._mssql", extra="synapse")
+    mssql_adapter = ensure_module("vertebra.extensions.sqlspec.adapters.mssql", extra="synapse")
+    synapse_server = getattr(connection_options, "synapse_server", None)
     synapse_database = getattr(connection_options, "synapse_database", None)
     auth_mechanism = getattr(connection_options, "synapse_auth_mechanism", None)
-    user = None
-    password = None
-    if auth_mechanism in SYNAPSE_USER_PASS_AUTH_MECHANISMS:
+
+    pool_kwargs: dict[str, Any] = {
+        "port": int(getattr(connection_options, "synapse_port", None) or 1433),
+        "database": synapse_database,
+        "encryption": "required",
+        "trust_server_certificate": False,
+        "connect_timeout": 30,
+    }
+    if synapse_server:
+        pool_kwargs["host"] = synapse_server
+
+    if auth_mechanism == SYNAPSE_AUTH_MECHANISM_SQL_PASSWORD:
         user = getattr(connection_options, "synapse_user", None)
         raw_pass = getattr(connection_options, "synapse_pass", None)
-        if raw_pass:
-            password = password_decryptor(raw_pass) if password_decryptor else raw_pass
+        password = password_decryptor(raw_pass) if (raw_pass and password_decryptor) else raw_pass
+        pool_kwargs["user"] = user
+        pool_kwargs["password"] = password
+    elif auth_mechanism == SYNAPSE_AUTH_MECHANISM_AD_PASSWORD:
+        raise BackendApiException(
+            f"Synapse auth mechanism {SYNAPSE_AUTH_MECHANISM_AD_PASSWORD!r} (ROPC) is not supported by the "
+            "Vertebra TDS 7.4 driver; configure ActiveDirectoryServicePrincipal, ActiveDirectoryMsi, or SqlPassword"
+        )
     elif auth_mechanism == SYNAPSE_AUTH_MECHANISM_AD_SERVICE_PRINCIPAL:
-        user = getattr(connection_options, "synapse_service_principal_id", None)
-        password = getattr(connection_options, "synapse_service_principal_secret", None)
+        raw_principal_id = getattr(connection_options, "synapse_service_principal_id", None)
+        raw_secret = getattr(connection_options, "synapse_service_principal_secret", None)
+        decrypted_secret = password_decryptor(raw_secret) if (raw_secret and password_decryptor) else raw_secret
+        client_id_raw: str | None = raw_principal_id
+        parsed_tenant: str | None = None
+        if isinstance(raw_principal_id, str) and "@" in raw_principal_id:
+            client_id_raw, parsed_tenant = raw_principal_id.split("@", 1)
+        raw_tenant = (
+            parsed_tenant or getattr(connection_options, "synapse_tenant_id", None) or os.environ.get("AZURE_TENANT_ID")
+        )
+        client_id = client_id_raw.strip() if isinstance(client_id_raw, str) else ""
+        client_secret = decrypted_secret.strip() if isinstance(decrypted_secret, str) else ""
+        tenant_id = raw_tenant.strip() if isinstance(raw_tenant, str) else ""
+        if not client_id or not client_secret:
+            raise BackendApiException(
+                "Synapse ActiveDirectoryServicePrincipal requires non-empty "
+                "synapse_service_principal_id and synapse_service_principal_secret"
+            )
+        if not tenant_id or tenant_id.lower() in {"organizations", "common", "consumers"}:
+            raise BackendApiException(
+                "Synapse ActiveDirectoryServicePrincipal requires a concrete Azure tenant_id "
+                "(via <client_id>@<tenant_id>, synapse_tenant_id, or AZURE_TENANT_ID)"
+            )
+        pool_kwargs["token_provider"] = AzureEntraTokenProvider(
+            client_id=client_id,
+            client_secret=client_secret,
+            tenant_id=tenant_id,
+        )
     elif auth_mechanism == SYNAPSE_AUTH_MECHANISM_AD_MSI:
-        user = getattr(connection_options, "synapse_msi_client_id", None)
-    pool_params = mssql_adapter.MssqlPythonPoolParams(
-        server=getattr(connection_options, "synapse_server", None),
-        port=int(getattr(connection_options, "synapse_port", None) or 1433),
-        database=synapse_database,
-        user=user,
-        password=password,
-        authentication=auth_mechanism,
-        encrypt=True,
-        trust_server_certificate=False,
-        connection_timeout=30,
-        autocommit=True,
-    )
-    return mssql_adapter.MssqlPythonConfig(
+        msi_client_id = getattr(connection_options, "synapse_msi_client_id", None)
+        pool_kwargs["token_provider"] = AzureEntraTokenProvider(client_id=msi_client_id or None)
+
+    pool_params = mssql_adapter.MSSQLPoolParams(**pool_kwargs)
+    return mssql_adapter.MSSQLSyncConfig(
         connection_config=pool_params,
         observability_config=build_db_observability_config(),
+        share_pool=False,
     )
 
 
@@ -196,7 +233,7 @@ class BackendSynapseApi(BackendApiInterface):
         no_caching=False,
         do_not_connect=False,
     ):
-        """Construct BackendSynapseApi with SQLSpec MssqlPythonConfig and CachedBackendCatalog."""
+        """Construct BackendSynapseApi with Vertebra SQLSpec MSSQLSyncConfig and CachedBackendCatalog."""
         super().__init__(
             connection_options,
             backend_type,
@@ -226,7 +263,8 @@ class BackendSynapseApi(BackendApiInterface):
                 password_decryptor=self._decrypt_password,
             )
             self._client = self._mssql_config.create_connection()
-            self._client.autocommit = True
+            if hasattr(self._client, "autocommit"):
+                self._client.autocommit = True
 
         self._cursor = None
         self._sql_engine_name = "Synapse"
@@ -412,8 +450,15 @@ class BackendSynapseApi(BackendApiInterface):
         return results
 
     def close(self):
-        if self._client:
-            self._client.close()
+        """Close the standalone Synapse client and any pooled connection managed by ``MSSQLSyncConfig``."""
+        client, self._client = self._client, None
+        config = self._mssql_config
+        try:
+            if client is not None and (config is None or client is not getattr(config, "connection_instance", None)):
+                client.close()
+        finally:
+            if config is not None and hasattr(config, "close_pool"):
+                config.close_pool()
 
     def compute_stats(
         self,
@@ -1626,6 +1671,39 @@ FROM   %(from_db_table)s%(where)s""" % {
     def udf_details(self, db_name, udf_name):
         raise NotImplementedError("UDFs are not supported for Synapse")
 
+    def select_to_arrow(
+        self,
+        sql: str,
+        query_params: Any = None,
+        *,
+        return_format: str = "table",
+        batch_size: int | None = None,
+        log_level: int | None = VVERBOSE,
+    ) -> Any:
+        """Execute a Synapse query and return an Arrow payload via MSSQLSyncConfig."""
+        assert sql
+        if self._dry_run:
+            self._log_or_not("%s SQL: %s" % (self._sql_engine_name, sql), log_level=log_level)
+            return None
+        self._log_or_not("%s SQL: %s" % (self._sql_engine_name, sql), log_level=log_level)
+        native_params = tuple(query_params) if query_params else ()
+        if self._mssql_config is not None:
+            with self._mssql_config.provide_session() as session:
+                arrow_kwargs: dict[str, Any] = {"return_format": return_format}
+                if batch_size is not None:
+                    arrow_kwargs["batch_size"] = batch_size
+                result = (
+                    session.select_to_arrow(sql, native_params, **arrow_kwargs)
+                    if native_params
+                    else session.select_to_arrow(sql, **arrow_kwargs)
+                )
+                return result.data if hasattr(result, "data") else result
+        if self._client is not None and hasattr(self._client, "select_to_arrow"):
+            return (
+                self._client.select_to_arrow(sql, native_params) if native_params else self._client.select_to_arrow(sql)
+            )
+        return None
+
     def _backend_capabilities(self):
         return SYNAPSE_CAPABILITIES.to_capability_dict()
 
@@ -1745,14 +1823,11 @@ FROM   %(from_db_table)s%(where)s""" % {
         return None
 
     def _close_cursor(self):
-        """After a DDL/DML operation this is raising and logging:
-            "Exception closing cursor: Attempt to use a closed cursor."
-        Those operations have None in the description property on the cursor so we
-        check for it before trying to close.
-        """
-        if self._client and self._cursor and self._cursor.description is not None:
+        """Close the active cursor unconditionally and reset the cached cursor reference."""
+        cursor, self._cursor = self._cursor, None
+        if cursor is not None:
             try:
-                self._cursor.close()
+                cursor.close()
             except Exception as exc:
                 self._log("Exception closing cursor:\n%s" % str(exc), detail=VVERBOSE)
 
@@ -1997,7 +2072,7 @@ FROM   %(from_db_table)s%(where)s""" % {
                     "%s SQL parameters: %s" % (self._sql_engine_name, query_params),
                     log_level=log_level,
                 )
-                self._cursor.execute(sql, *query_params)
+                self._cursor.execute(sql, tuple(query_params))
             else:
                 self._cursor.execute(sql)
             if fetch_action == FETCH_ACTION_ALL:
@@ -2245,7 +2320,13 @@ FROM   %(from_db_table)s%(where)s""" % {
         if not requests_row:
             self._log("Request information not found", detail=VVERBOSE)
             return []
-        request_id = requests_row.request_id
+        if hasattr(requests_row, "request_id"):
+            request_id = requests_row.request_id
+        else:
+            cursor_desc = self._cursor.description if self._cursor is not None else None
+            desc_cols = [str(col[0]).lower() for col in (cursor_desc or ()) if col]
+            req_idx = desc_cols.index("request_id") if "request_id" in desc_cols else 0
+            request_id = requests_row[req_idx]
 
         profile.append(("Request Information", self._format_profile_rows_for_logging([requests_row])))
 

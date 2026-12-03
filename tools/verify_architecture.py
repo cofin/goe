@@ -16,6 +16,7 @@ from pathlib import Path
 from goe.typing import FrozenBaseStruct
 
 __all__ = (
+    "RULE_NAMES",
     "ArchitectureViolation",
     "BaselineConfig",
     "load_baseline",
@@ -27,9 +28,55 @@ RULE_NAMES: tuple[str, ...] = (
     "raw-json",
     "sqlglot-boundary",
     "oracledb-boundary",
+    "retired-sdk-boundary",
     "nested-import",
     "member-ordering",
     "inline-comment",
+)
+
+_RETIRED_SDK_MODULES: tuple[str, ...] = (
+    "litestar",
+    "litestar_security",
+    "litestar_autowire",
+    "litestar_mcp",
+    "litestar_granian",
+    "httpx2",
+    "httptools",
+    "boto3",
+    "botocore",
+    "azure.storage",
+    "google.cloud.storage",
+    "google.cloud.bigquery_storage",
+    "google.cloud.bigquery_storage_v1",
+    "mssql_python",
+    "pyodbc",
+    "duckdb",
+)
+
+_ORACLEDB_BOUNDARY_MODULES: tuple[str, ...] = (
+    "oracledb",
+    "vertebra._oracle",
+)
+
+_ORACLEDB_ALLOWED_PREFIXES: tuple[str, ...] = (
+    "src/goe/persistence/oracle/",
+    "src/goe/offload/oracle/",
+)
+
+_ORACLEDB_ALLOWED_FILES: frozenset[str] = frozenset(
+    {
+        "src/goe/offload/transport/arrow_extractor.py",
+        "src/goe/persistence/registry.py",
+    }
+)
+
+_DYNAMIC_LOADER_FUNCS: frozenset[str] = frozenset(
+    {
+        "ensure_module",
+        "import_module",
+        "import_optional",
+        "module_available",
+    }
 )
 
 
@@ -140,6 +187,7 @@ def _scan_single_file(file_path: Path, *, rel_path: str) -> list[ArchitectureVio
     violations: list[ArchitectureViolation] = []
     violations.extend(_check_raw_json(tree, rel_path=rel_path))
     violations.extend(_check_import_boundaries(tree, rel_path=rel_path))
+    violations.extend(_check_retired_sdks(tree, rel_path=rel_path))
     violations.extend(_check_nested_imports(tree, rel_path=rel_path))
     violations.extend(_check_member_ordering(tree, rel_path=rel_path))
     violations.extend(_check_inline_comments(source, tree, rel_path=rel_path))
@@ -167,20 +215,20 @@ def _check_raw_json(tree: ast.AST, *, rel_path: str) -> list[ArchitectureViolati
 
 
 def _check_import_boundaries(tree: ast.AST, *, rel_path: str) -> list[ArchitectureViolation]:
-    """Enforce sqlglot and oracledb package import boundaries within src/goe/."""
+    """Enforce sqlglot and Oracle driver package import boundaries within src/goe/."""
     if not rel_path.startswith("src/goe/"):
         return []
     allow_sqlglot = rel_path.startswith(("src/goe/offload/sql_ast/", "src/goe/offload/predicates/"))
-    allow_oracledb = (
-        rel_path.startswith(("src/goe/persistence/oracle/", "src/goe/offload/oracle/"))
-        or rel_path == "src/goe/persistence/registry.py"
-    )
+    allow_oracledb = rel_path.startswith(_ORACLEDB_ALLOWED_PREFIXES) or rel_path in _ORACLEDB_ALLOWED_FILES
     violations: list[ArchitectureViolation] = []
 
     for node in ast.walk(tree):
-        imported_roots = _extract_import_roots(node)
-        for root_name in imported_roots:
-            if root_name == "sqlglot" and not allow_sqlglot:
+        candidates = _extract_imported_modules(node)
+        dynamic_mod = _extract_dynamic_loader_module(node)
+        if dynamic_mod is not None:
+            candidates.append(dynamic_mod)
+        if not allow_sqlglot:
+            for _ in _match_module_targets(candidates, ("sqlglot",)):
                 violations.append(
                     ArchitectureViolation(
                         path=rel_path,
@@ -189,25 +237,85 @@ def _check_import_boundaries(tree: ast.AST, *, rel_path: str) -> list[Architectu
                         message="sqlglot imports are restricted to src/goe/offload/sql_ast/",
                     )
                 )
-            if root_name == "oracledb" and not allow_oracledb:
+        if not allow_oracledb:
+            for matched in _match_module_targets(candidates, _ORACLEDB_BOUNDARY_MODULES):
                 violations.append(
                     ArchitectureViolation(
                         path=rel_path,
                         line=getattr(node, "lineno", 1),
                         rule="oracledb-boundary",
-                        message="oracledb imports are restricted to src/goe/persistence/oracle/ and src/goe/offload/oracle/",
+                        message=(
+                            f"{matched} imports are restricted to src/goe/persistence/oracle/, "
+                            "src/goe/offload/oracle/, src/goe/offload/transport/arrow_extractor.py, "
+                            "and src/goe/persistence/registry.py"
+                        ),
                     )
                 )
     return violations
 
 
-def _extract_import_roots(node: ast.AST) -> list[str]:
-    """Return top-level package names referenced by an Import or ImportFrom AST node."""
+def _check_retired_sdks(tree: ast.AST, *, rel_path: str) -> list[ArchitectureViolation]:
+    """Reject direct and dynamic imports of retired SDKs across src/goe/ and tests/unit/."""
+    if not rel_path.startswith(("src/goe/", "tests/unit/")):
+        return []
+    violations: list[ArchitectureViolation] = []
+    for node in ast.walk(tree):
+        candidates = _extract_imported_modules(node)
+        dynamic_mod = _extract_dynamic_loader_module(node)
+        if dynamic_mod is not None:
+            candidates.append(dynamic_mod)
+        for target in _match_module_targets(candidates, _RETIRED_SDK_MODULES):
+            violations.append(
+                ArchitectureViolation(
+                    path=rel_path,
+                    line=getattr(node, "lineno", 1),
+                    rule="retired-sdk-boundary",
+                    message=f"Retired SDK {target!r} is prohibited in src/goe/ and tests/unit/",
+                )
+            )
+    return violations
+
+
+def _extract_imported_modules(node: ast.AST) -> list[str]:
+    """Return dotted module names referenced by an absolute Import or ImportFrom AST node."""
     if isinstance(node, ast.Import):
-        return [alias.name.split(".", maxsplit=1)[0] for alias in node.names]
-    if isinstance(node, ast.ImportFrom) and node.module:
-        return [node.module.split(".", maxsplit=1)[0]]
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        refs = [node.module]
+        for alias in node.names:
+            if alias.name != "*":
+                refs.append(f"{node.module}.{alias.name}")
+        return refs
     return []
+
+
+def _extract_dynamic_loader_module(node: ast.AST) -> str | None:
+    """Return string-literal module name passed to dynamic module loader helpers."""
+    if not isinstance(node, ast.Call):
+        return None
+    dotted = _dotted_expr_name(node.func)
+    if dotted is None or dotted.rsplit(".", maxsplit=1)[-1] not in _DYNAMIC_LOADER_FUNCS:
+        return None
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        return node.args[0].value
+    for keyword in node.keywords:
+        if (
+            keyword.arg in {"module_name", "name"}
+            and isinstance(keyword.value, ast.Constant)
+            and isinstance(keyword.value.value, str)
+        ):
+            return keyword.value.value
+    return None
+
+
+def _match_module_targets(modules: Sequence[str], targets: Sequence[str]) -> list[str]:
+    """Return distinct target prefixes matched by any dotted module name in modules."""
+    matched: list[str] = []
+    for mod in modules:
+        for target in targets:
+            if (mod == target or mod.startswith(f"{target}.")) and target not in matched:
+                matched.append(target)
+    return matched
 
 
 def _check_nested_imports(tree: ast.AST, *, rel_path: str) -> list[ArchitectureViolation]:

@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: test-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   PYTHONUNBUFFERED: "1"
@@ -38,7 +38,7 @@ jobs:
       os: "ubuntu-latest"
 
   build-wheel:
-    name: Build pure Python wheel & sdist
+    name: Build pure Python wheel and sdist (uv_build)
     runs-on: ubuntu-latest
     needs:
       - test-linux
@@ -51,12 +51,18 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Set up Python
         run: uv python install ${{ env.STABLE_PYTHON_VERSION }}
 
       - name: Build wheel and sdist
-        run: uv build
+        run: uv build --clear
+
+      - name: Verify wheel and sdist artifacts
+        run: |
+          test "$(find dist -maxdepth 1 -name 'goe_framework-*.whl' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -name 'goe_framework-*.tar.gz' | wc -l)" -eq 1
 
       - uses: actions/upload-artifact@v4
         with:

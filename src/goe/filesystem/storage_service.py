@@ -1,42 +1,110 @@
 # SPDX-FileCopyrightText: 2026 The GOE Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unified staging storage service backed by sqlspec.storage and cloud SDKs."""
+"""Unified multicloud and local staging storage service backed by Vertebra SyncObjectStore."""
 
 from __future__ import annotations
 
 import logging
-import time
+import os
+import shutil
 from os.path import basename
 from os.path import exists as file_exists
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import boto3
-import google.cloud.storage as storage
-from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
-from azure.storage.blob import BlobServiceClient
-from botocore.exceptions import ClientError
-from google.api_core import exceptions as google_exceptions
-from google.api_core import retry
-from sqlspec.storage import storage_registry
-from sqlspec.storage.backends import FSSpecBackend, LocalStore, ObjectStoreBase, ObStoreBackend
+from sqlspec.storage.backends import ObjectStoreBase
+from vertebra.extensions.sqlspec.storage import ObjectStoreBackend, ObjectStoreRegistry, get_object_store_registry
+from vertebra.storage import (
+    AzureConfig,
+    GCSConfig,
+    LocalConfig,
+    ObjectMeta,
+    OCIConfig,
+    PreconditionError,
+    R2Config,
+    S3Config,
+    SyncGcpTokenCache,
+    SyncObjectStore,
+)
+from vertebra.typing import ImproperConfigurationError
 
-from goe.config.gcp_credentials import resolve_gcp_credentials
+from goe.config.gcp_credentials import build_gcp_auth_options, build_gcp_token_cache
 from goe.observability.storage import traced_storage_call
 from goe.typing import FrozenBaseStruct
 from goe.util.string_utils import add_suffix_in_same_case
+
+__all__ = [
+    "AZURE_STORAGE_SCHEMES",
+    "CLOUD_STORAGE_SCHEMES",
+    "DELETE_BATCH_LIMIT",
+    "DFS_RETRY_TIMEOUT",
+    "DFS_TYPE_DIRECTORY",
+    "DFS_TYPE_FILE",
+    "GOE_DFS_AZURE",
+    "GOE_DFS_GCS",
+    "GOE_DFS_LOCAL",
+    "GOE_DFS_OCI",
+    "GOE_DFS_R2",
+    "GOE_DFS_S3",
+    "OBJECT_STORE_SCHEMES",
+    "OFFLOAD_FS_SCHEME_ABFS",
+    "OFFLOAD_FS_SCHEME_ABFSS",
+    "OFFLOAD_FS_SCHEME_ADL",
+    "OFFLOAD_FS_SCHEME_AZ",
+    "OFFLOAD_FS_SCHEME_AZURE",
+    "OFFLOAD_FS_SCHEME_FILE",
+    "OFFLOAD_FS_SCHEME_GS",
+    "OFFLOAD_FS_SCHEME_HDFS",
+    "OFFLOAD_FS_SCHEME_INHERIT",
+    "OFFLOAD_FS_SCHEME_OCI",
+    "OFFLOAD_FS_SCHEME_R2",
+    "OFFLOAD_FS_SCHEME_S3",
+    "OFFLOAD_FS_SCHEME_S3A",
+    "OFFLOAD_FS_SCHEME_WASB",
+    "OFFLOAD_FS_SCHEME_WASBS",
+    "S3_STORAGE_SCHEMES",
+    "STREAMING_UPLOAD_THRESHOLD_BYTES",
+    "UNSUPPORTED_URI_SCHEME_EXCEPTION_TEXT",
+    "URI_SEP",
+    "VALID_OFFLOAD_FS_SCHEMES",
+    "AzureConfig",
+    "GCSConfig",
+    "GOEAzureTryAgainException",
+    "GOEDfsDeleteError",
+    "GOEDfsDeleteNotComplete",
+    "GOEDfsException",
+    "GOEDfsFilesNotVisible",
+    "LocalConfig",
+    "OCIConfig",
+    "ObjectStoreBackend",
+    "ObjectStoreBase",
+    "ObjectStoreRegistry",
+    "PreconditionError",
+    "R2Config",
+    "S3Config",
+    "StagingStorageService",
+    "StorageObjectStat",
+    "SyncObjectStore",
+    "azure_fq_container_name",
+    "gen_fs_uri",
+    "get_object_store_registry",
+    "uri_component_split",
+]
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 DELETE_BATCH_LIMIT = 1000
 DFS_RETRY_TIMEOUT = 60
+STREAMING_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
 
 GOE_DFS_GCS = "GOEGcs"
 GOE_DFS_S3 = "GOES3"
 GOE_DFS_AZURE = "GOEAzure"
+GOE_DFS_OCI = "GOEOci"
+GOE_DFS_R2 = "GOER2"
 GOE_DFS_LOCAL = "GOELocal"
 
 OFFLOAD_FS_SCHEME_GS = "gs"
@@ -49,6 +117,8 @@ OFFLOAD_FS_SCHEME_ABFS = "abfs"
 OFFLOAD_FS_SCHEME_ABFSS = "abfss"
 OFFLOAD_FS_SCHEME_AZ = "az"
 OFFLOAD_FS_SCHEME_AZURE = "azure"
+OFFLOAD_FS_SCHEME_OCI = "oci"
+OFFLOAD_FS_SCHEME_R2 = "r2"
 OFFLOAD_FS_SCHEME_FILE = "file"
 OFFLOAD_FS_SCHEME_HDFS = "hdfs"
 OFFLOAD_FS_SCHEME_INHERIT = "inherit"
@@ -66,22 +136,10 @@ VALID_OFFLOAD_FS_SCHEMES = [
     OFFLOAD_FS_SCHEME_ADL,
     OFFLOAD_FS_SCHEME_ABFS,
     OFFLOAD_FS_SCHEME_ABFSS,
+    OFFLOAD_FS_SCHEME_OCI,
+    OFFLOAD_FS_SCHEME_R2,
 ]
 
-CLOUD_STORAGE_SCHEMES: frozenset[str] = frozenset(
-    {
-        OFFLOAD_FS_SCHEME_GS,
-        OFFLOAD_FS_SCHEME_S3,
-        OFFLOAD_FS_SCHEME_S3A,
-        OFFLOAD_FS_SCHEME_ADL,
-        OFFLOAD_FS_SCHEME_WASB,
-        OFFLOAD_FS_SCHEME_WASBS,
-        OFFLOAD_FS_SCHEME_ABFS,
-        OFFLOAD_FS_SCHEME_ABFSS,
-        OFFLOAD_FS_SCHEME_AZ,
-        OFFLOAD_FS_SCHEME_FILE,
-    }
-)
 AZURE_STORAGE_SCHEMES: frozenset[str] = frozenset(
     {
         OFFLOAD_FS_SCHEME_ADL,
@@ -90,12 +148,38 @@ AZURE_STORAGE_SCHEMES: frozenset[str] = frozenset(
         OFFLOAD_FS_SCHEME_ABFS,
         OFFLOAD_FS_SCHEME_ABFSS,
         OFFLOAD_FS_SCHEME_AZ,
+        OFFLOAD_FS_SCHEME_AZURE,
     }
 )
+
 S3_STORAGE_SCHEMES: frozenset[str] = frozenset(
     {
         OFFLOAD_FS_SCHEME_S3,
         OFFLOAD_FS_SCHEME_S3A,
+    }
+)
+
+OBJECT_STORE_SCHEMES: frozenset[str] = frozenset(
+    {
+        OFFLOAD_FS_SCHEME_GS,
+        *S3_STORAGE_SCHEMES,
+        *AZURE_STORAGE_SCHEMES,
+        OFFLOAD_FS_SCHEME_OCI,
+        OFFLOAD_FS_SCHEME_R2,
+    }
+)
+
+CLOUD_STORAGE_SCHEMES: frozenset[str] = frozenset(
+    {
+        *OBJECT_STORE_SCHEMES,
+        OFFLOAD_FS_SCHEME_FILE,
+    }
+)
+
+SUPPORTED_URI_SCHEMES: frozenset[str] = frozenset(
+    {
+        *VALID_OFFLOAD_FS_SCHEMES,
+        *CLOUD_STORAGE_SCHEMES,
     }
 )
 
@@ -130,7 +214,7 @@ def uri_component_split(dfs_path: str) -> tuple[str, str, str]:
     assert isinstance(dfs_path, str)
     tokens = urlparse(dfs_path, allow_fragments=False)
     scheme = tokens.scheme.lower()
-    if scheme and scheme not in (*VALID_OFFLOAD_FS_SCHEMES, OFFLOAD_FS_SCHEME_FILE, OFFLOAD_FS_SCHEME_AZ):
+    if scheme and scheme not in SUPPORTED_URI_SCHEMES:
         raise GOEDfsException(f"{UNSUPPORTED_URI_SCHEME_EXCEPTION_TEXT}: {scheme}")
     return scheme, tokens.netloc, tokens.path
 
@@ -217,7 +301,7 @@ class StorageObjectStat(FrozenBaseStruct, frozen=True):
 
 
 class StagingStorageService:
-    """Unified cloud and local staging storage service backed by sqlspec.storage and cloud SDKs."""
+    """Unified cloud and local staging storage service backed by Vertebra SyncObjectStore."""
 
     def __init__(
         self,
@@ -234,7 +318,7 @@ class StagingStorageService:
         azure_account_domain: str | None = None,
         config: Any = None,
         client: Any = None,
-        backend_store: ObjectStoreBase | LocalStore | Any | None = None,
+        backend_store: SyncObjectStore | ObjectStoreBackend | ObjectStoreBase | Any | None = None,
         backend_overrides: dict[str, Any] | None = None,
         local_root: str | Path | None = None,
     ) -> None:
@@ -252,9 +336,13 @@ class StagingStorageService:
             azure_account_domain = "." + azure_account_domain
         self._azure_account_domain = azure_account_domain
         self._config = config
-        self._backend_store: ObjectStoreBase | LocalStore | Any | None = backend_store
         self._backend_overrides: dict[str, Any] = dict(backend_overrides or {})
         self._local_root = Path(local_root) if local_root is not None else Path("/")
+        self._stores: dict[tuple[str, str], SyncObjectStore] = {}
+        self._gcp_token_cache: SyncGcpTokenCache | None = None
+        self._client: Any = None
+        self._auto_client: Any = None
+        self._auto_backend_store: ObjectStoreBackend | None = None
 
         if self._scheme == OFFLOAD_FS_SCHEME_GS:
             self.dfs_mechanism = GOE_DFS_GCS
@@ -265,38 +353,144 @@ class StagingStorageService:
         elif self._scheme in AZURE_STORAGE_SCHEMES:
             self.dfs_mechanism = GOE_DFS_AZURE
             self.backend_dfs = "Azure"
+        elif self._scheme == OFFLOAD_FS_SCHEME_OCI:
+            self.dfs_mechanism = GOE_DFS_OCI
+            self.backend_dfs = "OCI"
+        elif self._scheme == OFFLOAD_FS_SCHEME_R2:
+            self.dfs_mechanism = GOE_DFS_R2
+            self.backend_dfs = "R2"
         else:
             self.dfs_mechanism = GOE_DFS_LOCAL
             self.backend_dfs = "Local"
 
+        self._backend_store: SyncObjectStore | ObjectStoreBackend | ObjectStoreBase | Any | None = backend_store
+        if isinstance(backend_store, SyncObjectStore):
+            wrapped_backend = ObjectStoreBackend(store=backend_store)
+            self._backend_store = wrapped_backend
+            self._auto_backend_store = None
+
         if client is not None:
-            self._client: Any = client
-        elif self._do_not_connect or self._backend_overrides or self._scheme == OFFLOAD_FS_SCHEME_FILE:
+            self._client = client
+        elif self._do_not_connect or self._backend_overrides:
             self._client = None
+        elif self._scheme == OFFLOAD_FS_SCHEME_FILE:
+            local_store = self._get_or_create_local_store()
+            self._client = local_store
+            self._auto_client = local_store
         else:
-            self._client = self._initialize_client()
+            self._client = self._initialize_default_store()
+            self._auto_client = self._client
 
         if self._backend_store is None and self._scheme == OFFLOAD_FS_SCHEME_FILE:
-            self._backend_store = LocalStore(str(self._local_root))
+            local_backend = ObjectStoreBackend(store=self._get_or_create_local_store())
+            self._backend_store = local_backend
+            self._auto_backend_store = local_backend
+        elif self._backend_store is None and isinstance(self._client, SyncObjectStore):
+            default_backend = ObjectStoreBackend(store=self._client)
+            self._backend_store = default_backend
+            self._auto_backend_store = default_backend
+
+    def __enter__(self) -> StagingStorageService:
+        """Return self so StagingStorageService can be used as a context manager."""
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback_obj: object) -> None:
+        """Close all owned object stores on context exit."""
+        self.close()
 
     @property
     def client(self) -> Any:
-        """Return the underlying cloud SDK client or sqlspec backend store."""
+        """Return the active SyncObjectStore or SQLSpec storage backend."""
         return self._client if self._client is not None else self._backend_store
 
     @property
-    def sqlspec_store(self) -> ObjectStoreBase | LocalStore | Any | None:
-        """Return the underlying sqlspec.storage backend store when configured."""
+    def sqlspec_store(self) -> ObjectStoreBackend | ObjectStoreBase | Any | None:
+        """Return the SQLSpec ObjectStoreBackend when configured."""
         return self._backend_store
 
+    @property
+    def token_cache(self) -> SyncGcpTokenCache | None:
+        """Return the shared Google Cloud OAuth2 token cache when resolved."""
+        return self._gcp_token_cache
+
     @staticmethod
-    def resolve_sqlspec_backend(uri: str, **kwargs: Any) -> ObjectStoreBase | LocalStore | Any:
-        """Resolve a sqlspec.storage backend store for a given URI."""
-        parsed = urlparse(uri)
-        if parsed.scheme in ("", OFFLOAD_FS_SCHEME_FILE):
-            base_dir = parsed.path or "/"
-            return LocalStore(base_dir)
-        return storage_registry.get(uri, **kwargs)
+    def normalize_object_store_uri(uri: str) -> str:
+        """Normalize GOE staging URIs (such as s3a://, r2://bucket@acct, or abfss://container@account...) for SyncObjectStore."""
+        scheme, raw_netloc, path = uri_component_split(uri)
+        norm_scheme = scheme.lower()
+        if norm_scheme in ("", OFFLOAD_FS_SCHEME_FILE):
+            resolved_root = Path(path or "/").resolve()
+            return f"file://{resolved_root.as_posix()}"
+        if norm_scheme == OFFLOAD_FS_SCHEME_S3A:
+            return f"s3://{raw_netloc}{path}"
+        if norm_scheme in AZURE_STORAGE_SCHEMES:
+            if norm_scheme == OFFLOAD_FS_SCHEME_ADL and "@" not in raw_netloc and "." in raw_netloc:
+                stripped = path.lstrip(URI_SEP)
+                container, _, remainder = stripped.partition(URI_SEP)
+                suffix = f"/{remainder}" if remainder else ""
+                return f"az://{container}{suffix}"
+            container = raw_netloc.split("@", maxsplit=1)[0] if "@" in raw_netloc else raw_netloc
+            return f"az://{container}{path}"
+        if norm_scheme == OFFLOAD_FS_SCHEME_R2 and "@" in raw_netloc:
+            bucket = raw_netloc.split("@", maxsplit=1)[0]
+            return f"r2://{bucket}{path}"
+        return f"{norm_scheme}://{raw_netloc}{path}"
+
+    @staticmethod
+    def resolve_sqlspec_backend(uri: str, **kwargs: Any) -> ObjectStoreBackend:
+        """Resolve a Vertebra ObjectStoreBackend for a given staging URI."""
+        scheme, raw_netloc, path = uri_component_split(uri)
+        norm_scheme = scheme.lower()
+        if norm_scheme in ("", OFFLOAD_FS_SCHEME_FILE):
+            base_dir = path or "/"
+            return ObjectStoreBackend(LocalConfig(root=base_dir, create_dirs=False), **kwargs)
+        token_cache = kwargs.pop("token_cache", None)
+        if norm_scheme == OFFLOAD_FS_SCHEME_GS and token_cache is None:
+            token_cache = build_gcp_token_cache()
+        target_uri = (
+            f"az://{raw_netloc}{path}" if norm_scheme in (OFFLOAD_FS_SCHEME_WASB, OFFLOAD_FS_SCHEME_WASBS) else uri
+        )
+        return ObjectStoreBackend(target_uri, token_cache=token_cache, **kwargs)
+
+    def close(self) -> None:
+        """Idempotently close every owned SyncObjectStore while leaving caller-injected stores untouched."""
+        auto_client = self._auto_client
+        auto_backend = self._auto_backend_store
+        injected_ids: set[int] = {id(override) for override in self._backend_overrides.values()}
+        if self._client is not None and self._client is not auto_client:
+            injected_ids.add(id(self._client))
+        if self._backend_store is not None and self._backend_store is not auto_backend:
+            injected_ids.add(id(self._backend_store))
+
+        owned_stores: list[Any] = list(self._stores.values())
+        self._stores.clear()
+        self._auto_client = None
+        self._auto_backend_store = None
+        if self._client is auto_client:
+            self._client = None
+        if self._backend_store is auto_backend:
+            self._backend_store = None
+        if auto_client is not None:
+            owned_stores.append(auto_client)
+        if auto_backend is not None:
+            owned_stores.append(auto_backend)
+
+        seen_ids: set[int] = set()
+        first_error: Exception | None = None
+        for store in owned_stores:
+            store_id = id(store)
+            if store_id in seen_ids or store_id in injected_ids:
+                continue
+            seen_ids.add(store_id)
+            close_fn = getattr(store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def debug(self, msg: str) -> None:
         """Log a debug message through OffloadMessages."""
@@ -307,27 +501,48 @@ class StagingStorageService:
         self._messages.log(msg, detail=detail)
 
     def container_exists(self, scheme: str, container: str) -> bool:
-        """Return True if the target cloud bucket or container exists."""
+        """Return True if the target cloud bucket or container exists and responds to listing."""
         assert container
         norm_scheme = (scheme or self._scheme).lower()
         if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
             return Path(container).exists() if container else True
-        if not self._client:
+        if norm_scheme not in OBJECT_STORE_SCHEMES:
             return False
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            return bool(self._gcs_bucket(container))
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            try:
-                self._client.meta.client.head_bucket(Bucket=container)
-                return True
-            except ClientError as exc:
-                error_code = int(exc.response["Error"]["Code"])
-                if error_code in (403, 404):
-                    return False
-                raise
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            return self._azure_container_exists(container)
-        return False
+        raw_netloc = container
+        uri_account: str | None = None
+        if norm_scheme in AZURE_STORAGE_SCHEMES and "@" in container:
+            clean_container, _, fq_host = container.partition("@")
+            uri_account = fq_host.split(".", maxsplit=1)[0] or None
+        elif norm_scheme in (OFFLOAD_FS_SCHEME_OCI, OFFLOAD_FS_SCHEME_R2) and "@" in container:
+            clean_container, _, extra = container.partition("@")
+            uri_account = extra or None
+        else:
+            clean_container = container
+        try:
+            store = self._resolve_store(
+                norm_scheme,
+                clean_container,
+                raw_netloc=raw_netloc,
+                uri_account=uri_account,
+                create_if_missing=not self._do_not_connect,
+            )
+        except GOEDfsException:
+            return False
+        if store is None:
+            return False
+        try:
+            self._probe_store_root(store)
+        except (FileNotFoundError, PermissionError, PreconditionError, GOEDfsException):
+            return False
+        except (OSError, RuntimeError) as exc:
+            message = str(exc).lower()
+            if any(
+                marker in message
+                for marker in ("not found", "nosuchbucket", "containernotfound", "404", "403", "forbidden", "denied")
+            ):
+                return False
+            raise
+        return True
 
     @traced_storage_call("copy_from_local", "remote_uri")
     def upload_file(self, local_path: str, remote_uri: str, *, overwrite: bool = False) -> bool | None:
@@ -366,12 +581,12 @@ class StagingStorageService:
 
     @traced_storage_call("list_dir", "remote_uri")
     def list_prefix(self, remote_uri: str) -> list[str] | None:
-        """List child URIs immediately within remote_uri."""
+        """List child URIs beneath remote_uri."""
         return self._list_prefix_impl(remote_uri)
 
     @traced_storage_call("delete", "remote_uri")
     def delete_prefix(self, remote_uri: str, *, recursive: bool = False) -> bool | None:
-        """Delete a single object or recursively delete a directory prefix in 1000-key batches."""
+        """Delete a single object or recursively delete a directory prefix in 1,000-key batches."""
         return self._delete_prefix_impl(remote_uri, recursive=recursive)
 
     def gen_uri(
@@ -385,9 +600,17 @@ class StagingStorageService:
     ) -> str:
         """Generate a normalized URI for the configured storage scheme."""
         norm_scheme = (scheme or self._scheme).lower()
-        if norm_scheme in AZURE_STORAGE_SCHEMES and self._azure_account_name and self._azure_account_domain:
+        if (
+            norm_scheme in AZURE_STORAGE_SCHEMES
+            and self._azure_account_name
+            and self._azure_account_domain
+            and "@" not in (container_override or container)
+        ):
             fq_container = container_override or azure_fq_container_name(
-                self._azure_account_name, self._azure_account_domain, container
+                self._azure_account_name,
+                self._azure_account_domain,
+                container,
+                scheme=norm_scheme,
             )
             return gen_fs_uri(
                 path_prefix,
@@ -406,524 +629,305 @@ class StagingStorageService:
             table_name=table_name,
         )
 
-    def _initialize_client(self) -> Any:
+    def _initialize_default_store(self) -> SyncObjectStore | None:
+        """Initialize shared credentials and any default container store on startup."""
         if self._scheme == OFFLOAD_FS_SCHEME_GS:
-            bundle = resolve_gcp_credentials(self._config)
-            if bundle.project:
-                return storage.Client(credentials=bundle.credentials, project=bundle.project)
-            return storage.Client(credentials=bundle.credentials)
-        if self._scheme in S3_STORAGE_SCHEMES:
-            return boto3.resource("s3")
-        if self._scheme in AZURE_STORAGE_SCHEMES:
-            assert self._azure_account_name, "Azure account name is required"
-            assert self._azure_account_key, "Azure account key is required"
-            azure_url = f"https://{self._azure_account_name}{self._azure_account_domain or ''}"
-            return BlobServiceClient(account_url=azure_url, credential=self._azure_account_key)
-        return None
-
-    def _resolve_active_store(self, scheme: str, container: str) -> Any:
-        norm_scheme = scheme.lower()
-        if container:
-            uri_key = f"{norm_scheme}://{container}"
-            if uri_key in self._backend_overrides:
-                return self._backend_overrides[uri_key]
-        if norm_scheme in self._backend_overrides:
-            return self._backend_overrides[norm_scheme]
-        if norm_scheme != OFFLOAD_FS_SCHEME_FILE and self._backend_store is not None and self._client is None:
-            if not isinstance(self._backend_store, LocalStore):
-                return self._backend_store
+            self._ensure_gcp_token_cache()
+            if self._container:
+                return self._resolve_store(self._scheme, self._container, create_if_missing=True)
+            return None
+        if self._scheme in OBJECT_STORE_SCHEMES and self._container and not self._dry_run:
+            return self._resolve_store(self._scheme, self._container, create_if_missing=True)
         return None
 
     def _uri_component_split(self, dfs_path: str) -> tuple[str, str, str]:
-        scheme, container, path = uri_component_split(dfs_path)
-        norm_scheme = (scheme or self._scheme).lower()
-        if norm_scheme in (OFFLOAD_FS_SCHEME_GS, *S3_STORAGE_SCHEMES, *AZURE_STORAGE_SCHEMES):
-            if path and path.startswith(URI_SEP):
-                path = path.lstrip(URI_SEP)
-        if norm_scheme in AZURE_STORAGE_SCHEMES and container and "@" in container:
-            container = container.split("@")[0]
-        return scheme or self._scheme, container, path
+        """Split a staging URI into normalized (scheme, container, key_or_path)."""
+        scheme, container, path, _, _ = self._split_target_uri(dfs_path)
+        return scheme, container, path
+
+    def _split_target_uri(self, dfs_path: str) -> tuple[str, str, str, str, str | None]:
+        """Return (scheme, container, normalized_path, raw_netloc, uri_account_or_namespace)."""
+        raw_scheme, raw_netloc, path = uri_component_split(dfs_path)
+        resolved_scheme = raw_scheme or self._scheme
+        norm_scheme = resolved_scheme.lower()
+        container = raw_netloc
+        uri_account: str | None = None
+
+        if norm_scheme in OBJECT_STORE_SCHEMES and path.startswith(URI_SEP):
+            path = path.lstrip(URI_SEP)
+
+        if norm_scheme in AZURE_STORAGE_SCHEMES:
+            if norm_scheme == OFFLOAD_FS_SCHEME_ADL and container and "@" not in container and "." in container:
+                uri_account = container.split(".", maxsplit=1)[0] or None
+                first_seg, _, remainder = path.partition(URI_SEP)
+                raw_netloc = f"{container}/{first_seg}" if first_seg else container
+                container = first_seg
+                path = remainder
+            elif container and "@" in container:
+                container, _, fq_host = container.partition("@")
+                uri_account = fq_host.split(".", maxsplit=1)[0] or None
+        elif norm_scheme in (OFFLOAD_FS_SCHEME_OCI, OFFLOAD_FS_SCHEME_R2) and container and "@" in container:
+            container, _, extra = container.partition("@")
+            uri_account = extra or None
+
+        return resolved_scheme, container, path, raw_netloc, uri_account
 
     def _upload_file_impl(self, local_path: str, dfs_path: str, *, overwrite: bool = False) -> bool | None:
+        """Upload local_path to dfs_path via SyncObjectStore, enforcing conditional overwrite."""
         assert local_path
         assert dfs_path
         assert isinstance(local_path, str)
         assert isinstance(dfs_path, str)
         logger.info("copy_from_local(%s, %s)", local_path, dfs_path)
-        scheme, container, path = self._uri_component_split(dfs_path)
+        scheme, container, path, raw_netloc, uri_account = self._split_target_uri(dfs_path)
         norm_scheme = scheme.lower()
+
         if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
-            return self._local_upload(local_path, path, overwrite=overwrite)
+            rel_target = self._local_relative_path(path)
+            if path.endswith(URI_SEP):
+                rel_target = f"{rel_target.rstrip(URI_SEP)}/{basename(local_path)}".lstrip("/")
+            self.debug(f"Copying to target scheme/container/path: {[scheme, container, rel_target]!s}")
+            if self._dry_run:
+                return None
+            local_store = self._get_or_create_local_store()
+            self._put_file_payload(local_store, rel_target, local_path, overwrite=overwrite, conflict_label=path)
+            return True
 
         target_path = (path + basename(local_path)) if path.endswith(URI_SEP) else path
         self.debug(f"Copying to target scheme/container/path: {[scheme, container, target_path]!s}")
         if self._dry_run:
             return None
 
-        active_store = self._resolve_active_store(norm_scheme, container)
-        if active_store is not None:
-            payload = Path(local_path).read_bytes()
-            write_kwargs: dict[str, Any] = (
-                {"if_generation_match": 0}
-                if (norm_scheme == OFFLOAD_FS_SCHEME_GS and not overwrite)
-                else {"overwrite": overwrite}
-            )
-            try:
-                active_store.write_bytes_sync(target_path, payload, **write_kwargs)
-            except FileExistsError as exc:
-                raise GOEDfsException(f"Cannot copy file over existing file: {target_path}") from exc
-            except TypeError:
-                if not overwrite and active_store.exists_sync(target_path):
-                    raise GOEDfsException(f"Cannot copy file over existing file: {target_path}")
-                active_store.write_bytes_sync(target_path, payload)
-            return True
-
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            bucket = self._gcs_bucket(container)
-            if not bucket:
-                raise GOEDfsException(f"Bucket does not exist: {container}")
-            blob = self._gcs_new_blob(bucket, target_path)
-            if_generation_match = None if overwrite else 0
-            try:
-                blob.upload_from_filename(local_path, if_generation_match=if_generation_match)
-            except google_exceptions.PreconditionFailed as exc:
-                raise GOEDfsException(f"Cannot copy file over existing file: {target_path}") from exc
-            return True
-
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            if self._s3_blob_exists(container, target_path) and not overwrite:
-                raise GOEDfsException(f"Cannot copy file over existing file: {target_path}")
-            s3_bucket = self._client.Bucket(container)
-            s3_bucket.upload_file(Filename=local_path, Key=target_path)
-            return True
-
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            if not self._azure_container_exists(container):
-                raise GOEDfsException(f"Container does not exist: {container}")
-            if self._azure_blob_exists(container, target_path) and not overwrite:
-                raise GOEDfsException(f"Cannot copy file over existing file: {target_path}")
-            container_client = self._client.get_container_client(container)
-            with open(local_path, "rb") as handle:
-                container_client.upload_blob(name=target_path, data=handle, overwrite=overwrite)
-            return True
-
-        raise GOEDfsException(f"Unsupported storage scheme: {scheme}")
+        store = self._require_store(norm_scheme, container, raw_netloc=raw_netloc, uri_account=uri_account)
+        self._put_file_payload(
+            store,
+            target_path,
+            local_path,
+            overwrite=overwrite,
+            conflict_label=target_path,
+            scheme=norm_scheme,
+        )
+        return True
 
     def _download_file_impl(self, dfs_path: str, local_path: str, *, overwrite: bool = False) -> None:
+        """Download dfs_path into local_path via SyncObjectStore.get_file."""
         assert dfs_path
         assert local_path
         assert isinstance(dfs_path, str)
         assert isinstance(local_path, str)
         logger.info("copy_to_local(%s, %s)", dfs_path, local_path)
-        scheme, container, path = self._uri_component_split(dfs_path)
+        scheme, container, path, raw_netloc, uri_account = self._split_target_uri(dfs_path)
         norm_scheme = scheme.lower()
         self.debug(f"Copying from scheme/container/path: {[scheme, container, path]!s}")
         if self._dry_run:
             return
 
+        if file_exists(local_path) and not overwrite:
+            raise GOEDfsException(f"Cannot copy file over existing file: {local_path}")
+
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
         if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
-            self._local_download(path, local_path, overwrite=overwrite)
+            local_store = self._get_or_create_local_store()
+            rel_source = self._local_relative_path(path)
+            self._download_from_store(local_store, rel_source, local_path, missing_label=path)
             return
 
-        active_store = self._resolve_active_store(norm_scheme, container)
-        if active_store is not None:
-            if file_exists(local_path) and not overwrite:
-                raise GOEDfsException(f"Cannot copy file over existing file: {local_path}")
-            data = active_store.read_bytes_sync(path)
-            Path(local_path).write_bytes(data)
-            return
-
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            if file_exists(local_path) and not overwrite:
-                raise GOEDfsDeleteError(f"Cannot copy file over existing file: {local_path}")
-            bucket = self._gcs_bucket(container)
-            if not bucket:
-                raise GOEDfsException(f"Bucket does not exist: {container}")
-            blob = bucket.get_blob(path)
-            if not blob:
-                raise GOEDfsException(f"Cannot download non-existent file: {path}")
-            blob.download_to_filename(local_path)
-            return
-
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            if file_exists(local_path) and not overwrite:
-                raise GOEDfsException(f"Cannot copy file over existing file: {local_path}")
-            s3_bucket = self._client.Bucket(container)
-            s3_bucket.download_file(Key=path, Filename=local_path)
-            return
-
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            if file_exists(local_path) and not overwrite:
-                raise GOEDfsException(f"Cannot copy file over existing file: {local_path}")
-            blob_client = self._client.get_blob_client(container, blob=path)
-            with open(local_path, "wb") as handle:
-                stream = blob_client.download_blob()
-                handle.write(stream.readall())
-            return
-
-        raise GOEDfsException(f"Unsupported storage scheme: {scheme}")
+        store = self._require_store(norm_scheme, container, raw_netloc=raw_netloc, uri_account=uri_account)
+        self._download_from_store(store, path, local_path, missing_label=path)
 
     def _read_bytes_impl(self, dfs_path: str, *, as_str: bool = False) -> bytes | str | None:
+        """Read full payload bytes or UTF-8 string via SyncObjectStore.get."""
         assert dfs_path
         assert isinstance(dfs_path, str)
         logger.info("read(%s)", dfs_path)
-        scheme, container, path = self._uri_component_split(dfs_path)
+        scheme, container, path, raw_netloc, uri_account = self._split_target_uri(dfs_path)
         norm_scheme = scheme.lower()
         self.debug(f"Downloading contents of scheme/container/path: {[scheme, container, path]!s}")
         if self._dry_run:
             return None
 
         if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
-            store = self._ensure_local_store()
-            rel_path = self._local_relative_path(path)
-            if not store.exists_sync(rel_path):
-                raise GOEDfsException(f"Cannot download non-existent file: {path}")
-            return store.read_text_sync(rel_path) if as_str else store.read_bytes_sync(rel_path)
-
-        active_store = self._resolve_active_store(norm_scheme, container)
-        if active_store is not None:
-            if not active_store.exists_sync(path):
-                raise GOEDfsException(f"Cannot download non-existent file: {path}")
-            raw_bytes = active_store.read_bytes_sync(path)
+            local_store = self._get_or_create_local_store()
+            rel_key = self._local_relative_path(path)
+            raw_bytes = self._get_bytes_from_store(local_store, rel_key, missing_label=path)
             return raw_bytes.decode("utf-8") if as_str else raw_bytes
 
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            bucket = self._gcs_bucket(container)
-            if not bucket:
-                raise GOEDfsException(f"Bucket does not exist: {container}")
-            blob = bucket.get_blob(path)
-            if not blob:
-                raise GOEDfsException(f"Cannot download non-existent file: {path}")
-            data = blob.download_as_bytes()
-            return data.decode() if as_str else data
-
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            try:
-                s3_object = self._client.Object(container, path)
-                s3_response = s3_object.get()
-                if s3_response and s3_response.get("Body"):
-                    content = s3_response["Body"].read()
-                    return content.decode() if as_str else content
-                return None
-            except self._client.meta.client.exceptions.NoSuchKey as exc:
-                raise GOEDfsException(f"Cannot download non-existent file: {path}") from exc
-
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            if not self._azure_blob_exists(container, path):
-                raise GOEDfsException(f"Cannot download non-existent file: {path}")
-            blob_client = self._client.get_blob_client(container, blob=path)
-            content = blob_client.download_blob().readall()
-            return content.decode() if as_str else content
-
-        raise GOEDfsException(f"Unsupported storage scheme: {scheme}")
+        store = self._require_store(norm_scheme, container, raw_netloc=raw_netloc, uri_account=uri_account)
+        raw_bytes = self._get_bytes_from_store(store, path, missing_label=path)
+        return raw_bytes.decode("utf-8") if as_str else raw_bytes
 
     def _write_bytes_impl(self, dfs_path: str, data: str | bytes, *, overwrite: bool = False) -> None:
+        """Write raw bytes or UTF-8 text via SyncObjectStore.put with conditional preconditions."""
         assert dfs_path
         assert isinstance(dfs_path, str)
         logger.info("write(%s)", dfs_path)
-        scheme, container, path = self._uri_component_split(dfs_path)
+        scheme, container, path, raw_netloc, uri_account = self._split_target_uri(dfs_path)
         norm_scheme = scheme.lower()
         self.debug(f"Writing contents of scheme/container/path: {[scheme, container, path]!s}")
         if self._dry_run:
             return
 
+        payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
         if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
-            store = self._ensure_local_store()
-            rel_path = self._local_relative_path(path)
-            if not overwrite and store.exists_sync(rel_path):
-                raise GOEDfsException(f"Cannot write to existing file: {path}")
-            if isinstance(data, str):
-                store.write_text_sync(rel_path, data)
-            else:
-                store.write_bytes_sync(rel_path, data)
+            local_store = self._get_or_create_local_store()
+            rel_key = self._local_relative_path(path)
+            self._put_bytes_payload(local_store, rel_key, payload, overwrite=overwrite, conflict_label=path)
             return
 
-        active_store = self._resolve_active_store(norm_scheme, container)
-        if active_store is not None:
-            payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-            write_kwargs: dict[str, Any] = (
-                {"if_generation_match": 0}
-                if (norm_scheme == OFFLOAD_FS_SCHEME_GS and not overwrite)
-                else {"overwrite": overwrite}
-            )
-            try:
-                active_store.write_bytes_sync(path, payload, **write_kwargs)
-            except FileExistsError as exc:
-                raise GOEDfsException(f"Cannot write to existing file: {path}") from exc
-            except TypeError:
-                if not overwrite and active_store.exists_sync(path):
-                    raise GOEDfsException(f"Cannot write to existing file: {path}")
-                active_store.write_bytes_sync(path, payload)
-            return
+        store = self._require_store(norm_scheme, container, raw_netloc=raw_netloc, uri_account=uri_account)
+        self._put_bytes_payload(store, path, payload, overwrite=overwrite, conflict_label=path, scheme=norm_scheme)
 
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            bucket = self._gcs_bucket(container)
-            if not bucket:
-                raise GOEDfsException(f"Bucket does not exist: {container}")
-            blob = self._gcs_new_blob(bucket, path)
-            if_generation_match = None if overwrite else 0
-            try:
-                blob.upload_from_string(data, if_generation_match=if_generation_match)
-            except google_exceptions.PreconditionFailed as exc:
-                raise GOEDfsException(f"Cannot write to existing file: {path}") from exc
-            return
-
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            if self._s3_blob_exists(container, path) and not overwrite:
-                raise GOEDfsException(f"Cannot write over existing file: {path}")
-            s3_bucket = self._client.Bucket(container)
-            s3_bucket.put_object(Key=path, Body=data)
-            return
-
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            if not self._azure_container_exists(container):
-                raise GOEDfsException(f"Container does not exist: {container}")
-            if self._azure_blob_exists(container, path) and not overwrite:
-                raise GOEDfsException(f"Cannot write to existing file: {path}")
-            container_client = self._client.get_container_client(container)
-            container_client.upload_blob(name=path, data=data, overwrite=overwrite)
-            return
-
-        raise GOEDfsException(f"Unsupported storage scheme: {scheme}")
-
-    @retry.Retry(
-        predicate=retry.if_exception_type(GOEAzureTryAgainException),
-        deadline=DFS_RETRY_TIMEOUT,
-    )
     def _stat_uri_impl(self, dfs_path: str) -> dict[str, Any] | None:
+        """Stat an exact object via head(key), falling back to a bounded 2-key prefix probe."""
         assert dfs_path
         assert isinstance(dfs_path, str)
         logger.info("stat(%s)", dfs_path)
-        scheme, container, path = self._uri_component_split(dfs_path)
+        scheme, container, path, raw_netloc, uri_account = self._split_target_uri(dfs_path)
         norm_scheme = scheme.lower()
 
         if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
-            return self._local_stat(path)
-
-        active_store = self._resolve_active_store(norm_scheme, container)
-        if active_store is not None:
-            clean_path = path.rstrip(URI_SEP)
-            if hasattr(active_store, "is_object_sync") and active_store.is_object_sync(clean_path):
-                meta = active_store.get_metadata_sync(clean_path)
-                size = meta.get("size") if isinstance(meta, dict) else getattr(meta, "size", 0)
-                return StorageObjectStat(uri=dfs_path, object_type=DFS_TYPE_FILE, length=size).to_stat_dict()
-            if hasattr(active_store, "exists_sync") and active_store.exists_sync(clean_path):
-                size = len(active_store.read_bytes_sync(clean_path))
-                return StorageObjectStat(uri=dfs_path, object_type=DFS_TYPE_FILE, length=size).to_stat_dict()
-            if active_store.list_objects_sync(prefix=clean_path + URI_SEP, max_results=2):
-                return StorageObjectStat(uri=dfs_path, object_type=DFS_TYPE_DIRECTORY, length=None).to_stat_dict()
-            return None
-
-        if not self._client:
-            return None
+            return self._local_stat(dfs_path, path)
 
         self.debug(f"Checking status of scheme/container/path: {[scheme, container, path]!s}")
-        path = path.rstrip(URI_SEP)
-
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            if not self._gcs_bucket(container):
-                raise GOEDfsException(f"Bucket does not exist: {container}")
-            blobs = list(self._client.list_blobs(container, prefix=path, max_results=2))
-            if len(blobs) == 1 and blobs[0].name == path:
-                return {"length": blobs[0].size, "permission": None, "type": DFS_TYPE_FILE}
-            dir_prefix = path + URI_SEP
-            blobs = list(self._client.list_blobs(container, prefix=dir_prefix, max_results=2))
-            if bool(blobs):
-                return {"length": None, "permission": None, "type": DFS_TYPE_DIRECTORY}
+        store = self._resolve_store(
+            norm_scheme,
+            container,
+            raw_netloc=raw_netloc,
+            uri_account=uri_account,
+            create_if_missing=not self._do_not_connect,
+        )
+        if store is None:
             return None
 
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            matches = self._s3_list_by_prefix(container, path)
-            if path in matches:
-                return matches[path]
-            if path + URI_SEP in matches:
-                return matches[path + URI_SEP]
-            self.debug(f"Could not find path in {len(matches)} matched files")
-            return None
+        clean_key = path.rstrip(URI_SEP)
+        if clean_key and not path.endswith(URI_SEP):
+            exact_size = self._head_size(store, clean_key)
+            if exact_size is not None:
+                return StorageObjectStat(uri=dfs_path, object_type=DFS_TYPE_FILE, length=exact_size).to_stat_dict()
 
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            if not self._azure_container_exists(container):
-                raise GOEDfsException(f"Container does not exist: {container}")
-            try:
-                blobs = self._azure_list_blobs(container, path)
-            except HttpResponseError as exc:
-                if "OperationTimedOut" in str(exc):
-                    self.debug(f"Azure list_blobs timeout, retrying operation:\n{exc!s}")
-                    raise GOEAzureTryAgainException from exc
-                raise
-            matched_files = [_ for _ in blobs if _.name == path]
-            matched_dirs = [_ for _ in blobs if _.name == path.rstrip(URI_SEP) + URI_SEP]
-            if matched_dirs:
-                return {"length": 0, "permission": None, "type": DFS_TYPE_DIRECTORY}
-            if len(matched_files) > 1:
-                self.debug(f"Multiple file matches: {matched_files!s}")
-                raise GOEDfsException(f"Path matches multiple files: {dfs_path}")
-            if matched_files:
-                return {
-                    "length": matched_files[0].size,
-                    "permission": None,
-                    "type": DFS_TYPE_FILE,
-                }
-            return None
-
+        dir_prefix = f"{clean_key}{URI_SEP}" if clean_key else ""
+        if self._has_prefix_entries(store, dir_prefix, limit=2):
+            return StorageObjectStat(uri=dfs_path, object_type=DFS_TYPE_DIRECTORY, length=None).to_stat_dict()
         return None
 
     def _list_prefix_impl(self, dfs_path: str) -> list[str] | None:
+        """List URIs beneath dfs_path via SyncObjectStore.list."""
         assert dfs_path
         assert isinstance(dfs_path, str)
         logger.info("list_dir(%s)", dfs_path)
-        scheme, container, path = self._uri_component_split(dfs_path)
+        scheme, container, path, raw_netloc, uri_account = self._split_target_uri(dfs_path)
         norm_scheme = scheme.lower()
 
         if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
             return self._local_list_dir(path)
 
-        if path and not path.endswith(URI_SEP):
-            path += URI_SEP
-        self.debug(f"Listing contents of scheme/container/path: {[scheme, container, path]!s}")
-
-        active_store = self._resolve_active_store(norm_scheme, container)
-        if active_store is not None:
-            objects = active_store.list_objects_sync(prefix=path)
-            return [self.gen_uri(scheme, container, str(obj)) for obj in objects if str(obj) != path]
-
-        if not self._client:
+        prefix = path if (not path or path.endswith(URI_SEP)) else path + URI_SEP
+        self.debug(f"Listing contents of scheme/container/path: {[scheme, container, prefix]!s}")
+        store = self._resolve_store(
+            norm_scheme,
+            container,
+            raw_netloc=raw_netloc,
+            uri_account=uri_account,
+            create_if_missing=not self._do_not_connect,
+        )
+        if store is None:
             return None
 
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            if not self._gcs_bucket(container):
-                raise GOEDfsException(f"Bucket does not exist: {container}")
-            blobs = list(self._client.list_blobs(container, prefix=path))
-            blob_names = [_.name for _ in blobs if _.name != path]
-            return [self.gen_uri(scheme, container, _) for _ in blob_names]
+        keys = self._list_all_keys(store, prefix)
+        container_override = raw_netloc if raw_netloc and ("@" in raw_netloc or "/" in raw_netloc) else None
+        return [
+            self.gen_uri(scheme, container, key, container_override=container_override) for key in keys if key != prefix
+        ]
 
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            objects = self._s3_list_by_prefix(container, path)
-            if objects:
-                self.debug(f"Matched objects: {len(objects)}")
-                return [self.gen_uri(scheme, container, _) for _ in list(objects.keys())]
-            return None
-
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            if not self._azure_container_exists(container):
-                raise GOEDfsException(f"Container does not exist: {container}")
-            blob_names = self._azure_list_blob_names(container, path)
-            blob_names = [_ for _ in blob_names if _ != path]
-            return [self.gen_uri(scheme, container, _) for _ in blob_names]
-
-        return None
-
-    @retry.Retry(
-        predicate=retry.if_exception_type(GOEDfsDeleteNotComplete, GOEAzureTryAgainException),
-        deadline=DFS_RETRY_TIMEOUT,
-    )
     def _delete_prefix_impl(self, dfs_path: str, *, recursive: bool = False) -> bool | None:
+        """Delete a single object or recursively delete a prefix in 1,000-key batches."""
         assert dfs_path
         assert isinstance(dfs_path, str)
         logger.info("delete(%s, %s)", dfs_path, recursive)
-        scheme, container, path = self._uri_component_split(dfs_path)
+        scheme, container, path, raw_netloc, uri_account = self._split_target_uri(dfs_path)
         norm_scheme = scheme.lower()
         self.debug(f"Delete scheme/container/path: {[scheme, container, path]!s}")
 
-        if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
-            if self._dry_run:
-                return True
-            return self._local_delete(path, recursive=recursive)
-
-        active_store = self._resolve_active_store(norm_scheme, container)
-        if active_store is not None:
-            if self._dry_run:
-                return True
-            if not recursive:
-                try:
-                    active_store.delete_sync(path)
-                except FileNotFoundError:
-                    return None
-                return True
-            prefix = path if path.endswith(URI_SEP) else path + URI_SEP
-            keys = [str(k) for k in active_store.list_objects_sync(prefix=prefix)]
-            for offset in range(0, len(keys), DELETE_BATCH_LIMIT):
-                batch = keys[offset : offset + DELETE_BATCH_LIMIT]
-                active_store.delete_sync(batch)
+        if self._dry_run:
             return True
 
-        if norm_scheme == OFFLOAD_FS_SCHEME_GS:
-            return self._gcs_delete(scheme, container, path, dfs_path, recursive=recursive)
-        if norm_scheme in S3_STORAGE_SCHEMES:
-            return self._s3_delete(scheme, container, path, dfs_path, recursive=recursive)
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            return self._azure_delete(scheme, container, path, dfs_path, recursive=recursive)
+        if norm_scheme == OFFLOAD_FS_SCHEME_FILE:
+            return self._local_delete(path, recursive=recursive)
 
-        raise GOEDfsException(f"Unsupported storage scheme: {scheme}")
-
-    def _ensure_local_store(self) -> LocalStore:
-        if isinstance(self._backend_store, LocalStore):
-            return self._backend_store
-        store = LocalStore(str(self._local_root))
-        self._backend_store = store
-        return store
-
-    def _local_relative_path(self, raw_path: str) -> str:
-        clean = raw_path
-        root_str = str(self._local_root)
-        if root_str != "/" and clean.startswith(root_str):
-            clean = clean[len(root_str) :]
-        return clean.lstrip("/")
-
-    def _local_upload(self, local_path: str, target_uri_path: str, *, overwrite: bool = False) -> bool | None:
-        store = self._ensure_local_store()
-        rel_target = self._local_relative_path(target_uri_path)
-        if target_uri_path.endswith(URI_SEP):
-            rel_target = f"{rel_target.rstrip(URI_SEP)}/{basename(local_path)}".lstrip("/")
-        if self._dry_run:
+        store = self._resolve_store(
+            norm_scheme,
+            container,
+            raw_netloc=raw_netloc,
+            uri_account=uri_account,
+            create_if_missing=not self._do_not_connect,
+        )
+        if store is None:
             return None
-        if store.exists_sync(rel_target) and not overwrite:
-            raise GOEDfsException(f"Cannot copy file over existing file: {target_uri_path}")
-        payload = Path(local_path).read_bytes()
-        store.write_bytes_sync(rel_target, payload)
+
+        clean_key = path.rstrip(URI_SEP)
+        if not recursive:
+            if not clean_key or self._head_size(store, clean_key) is None:
+                return None
+            self._delete_single_key(store, clean_key)
+            return True
+
+        prefix = f"{clean_key}{URI_SEP}" if clean_key else ""
+        keys = self._collect_prefix_keys(store, prefix)
+        if norm_scheme in (OFFLOAD_FS_SCHEME_ABFS, OFFLOAD_FS_SCHEME_ABFSS):
+            keys.sort(key=lambda item: item.count(URI_SEP), reverse=True)
+        if keys:
+            for offset in range(0, len(keys), DELETE_BATCH_LIMIT):
+                batch = keys[offset : offset + DELETE_BATCH_LIMIT]
+                self._delete_batch(store, batch)
+            return True
+        if clean_key:
+            self._delete_single_key(store, clean_key)
         return True
 
-    def _local_download(self, source_uri_path: str, local_path: str, *, overwrite: bool = False) -> None:
-        store = self._ensure_local_store()
-        rel_source = self._local_relative_path(source_uri_path)
-        if file_exists(local_path) and not overwrite:
-            raise GOEDfsException(f"Cannot copy file over existing file: {local_path}")
-        if not store.exists_sync(rel_source):
-            raise GOEDfsException(f"Cannot download non-existent file: {source_uri_path}")
-        payload = store.read_bytes_sync(rel_source)
-        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(local_path).write_bytes(payload)
-
-    def _local_stat(self, target_uri_path: str) -> dict[str, Any] | None:
-        fs_path = Path(target_uri_path)
-        if not fs_path.exists():
-            return None
-        if fs_path.is_dir():
-            return {"length": None, "permission": None, "type": DFS_TYPE_DIRECTORY}
-        return {"length": fs_path.stat().st_size, "permission": None, "type": DFS_TYPE_FILE}
+    def _local_stat(self, dfs_path: str, target_uri_path: str) -> dict[str, Any] | None:
+        """Stat a local file:// URI through SyncObjectStore and directory inspection."""
+        local_store = self._get_or_create_local_store()
+        rel_key = self._local_relative_path(target_uri_path).rstrip(URI_SEP)
+        if rel_key and not target_uri_path.endswith(URI_SEP):
+            exact_size = self._head_size(local_store, rel_key)
+            if exact_size is not None:
+                return StorageObjectStat(uri=dfs_path, object_type=DFS_TYPE_FILE, length=exact_size).to_stat_dict()
+        dir_prefix = f"{rel_key}{URI_SEP}" if rel_key else ""
+        if self._has_prefix_entries(local_store, dir_prefix, limit=2) or Path(target_uri_path).is_dir():
+            return StorageObjectStat(uri=dfs_path, object_type=DFS_TYPE_DIRECTORY, length=None).to_stat_dict()
+        return None
 
     def _local_list_dir(self, target_uri_path: str) -> list[str] | None:
+        """List direct child entries of a local directory path."""
         fs_path = Path(target_uri_path)
         if not fs_path.exists() or not fs_path.is_dir():
             return None
-        return sorted(f"file://{child}" for child in fs_path.iterdir())
+        local_store = self._get_or_create_local_store()
+        rel_prefix = self._local_relative_path(target_uri_path).rstrip(URI_SEP)
+        prefix = f"{rel_prefix}{URI_SEP}" if rel_prefix else ""
+        objects, subprefixes = local_store.list_with_delimiter(prefix)
+        entries: set[str] = {f"file://{(self._local_root / obj.path).as_posix()}" for obj in objects}
+        entries.update(f"file://{(self._local_root / sub.rstrip(URI_SEP)).as_posix()}" for sub in subprefixes)
+        entries.update(f"file://{child}" for child in fs_path.iterdir())
+        return sorted(entries)
 
     def _local_delete(self, target_uri_path: str, *, recursive: bool = False) -> bool | None:
-        store = self._ensure_local_store()
+        """Delete a local file or directory tree in 1,000-key batches via SyncObjectStore."""
+        local_store = self._get_or_create_local_store()
         fs_path = Path(target_uri_path)
         if not fs_path.exists():
             return True if recursive else None
         if fs_path.is_file():
-            store.delete_sync(self._local_relative_path(target_uri_path))
+            local_store.delete(self._local_relative_path(target_uri_path))
             return True
         if not recursive:
             raise GOEDfsException(f"Cannot delete directory without recursive=True: {target_uri_path}")
-        all_files = sorted(p for p in fs_path.rglob("*") if p.is_file())
-        rel_keys = [self._local_relative_path(str(p)) for p in all_files]
+        rel_prefix = self._local_relative_path(target_uri_path).rstrip(URI_SEP)
+        prefix = f"{rel_prefix}{URI_SEP}" if rel_prefix else ""
+        rel_keys = self._collect_prefix_keys(local_store, prefix)
         for offset in range(0, len(rel_keys), DELETE_BATCH_LIMIT):
             batch = rel_keys[offset : offset + DELETE_BATCH_LIMIT]
-            for rel_key in batch:
-                store.delete_sync(rel_key)
+            self._delete_batch(local_store, batch)
         for dir_path in sorted((p for p in fs_path.rglob("*") if p.is_dir()), reverse=True):
             if dir_path.exists():
                 dir_path.rmdir()
@@ -931,237 +935,483 @@ class StagingStorageService:
             fs_path.rmdir()
         return True
 
-    def _post_cloud_delete_wait(self, scheme: str) -> None:
-        if scheme.lower() in (
-            OFFLOAD_FS_SCHEME_WASB,
-            OFFLOAD_FS_SCHEME_WASBS,
-            OFFLOAD_FS_SCHEME_ABFS,
-            OFFLOAD_FS_SCHEME_ABFSS,
-            OFFLOAD_FS_SCHEME_ADL,
-            OFFLOAD_FS_SCHEME_AZ,
-        ):
-            time.sleep(1)
-
-    def _gcs_bucket(self, container: str) -> Any:
+    def _local_relative_path(self, raw_path: str) -> str:
+        """Convert an absolute filesystem path into a LocalConfig root-relative key."""
+        resolved_root = self._local_root.resolve()
+        resolved_target = Path(raw_path).resolve()
         try:
-            return self._client.get_bucket(container)
-        except google_exceptions.NotFound:
-            return None
+            rel_posix = resolved_target.relative_to(resolved_root).as_posix()
+        except ValueError as exc:
+            raise GOEDfsException(f"Path {raw_path!r} lies outside local storage root {self._local_root}") from exc
+        return "" if rel_posix == "." else rel_posix
 
-    def _gcs_new_blob(self, bucket: Any, path: str) -> Any:
-        return storage.Blob(path, bucket, kms_key_name=self._google_kms_key_name)
-
-    def _gcs_pragmatic_delete(self, blob: Any) -> None:
-        try:
-            blob.delete()
-        except google_exceptions.NotFound:
-            self.debug(f"blob.delete({blob.name}) returned 404 (NotFound), accepting as deleted")
-
-    def _gcs_delete(self, scheme: str, container: str, path: str, dfs_path: str, *, recursive: bool) -> bool | None:
-        if not self._client:
-            return None
-        bucket = self._gcs_bucket(container)
-        if not bucket:
-            raise GOEDfsException(f"Bucket does not exist: {container}")
-        if not recursive or (self._stat_uri_impl(dfs_path) or {}).get("type") == DFS_TYPE_FILE:
-            blob = bucket.get_blob(path)
-            if not blob:
-                return None
-            if not self._dry_run:
-                self._gcs_pragmatic_delete(blob)
-                self._post_cloud_delete_wait(scheme)
-                if bucket.get_blob(path):
-                    self.debug("GCS delete incomplete, retrying")
-                    raise GOEDfsDeleteNotComplete
-        else:
-            self.debug(f"Recursive delete using directory prefix: {path}")
-            prefix = path if path.endswith(URI_SEP) else path + URI_SEP
-            blobs = list(self._client.list_blobs(container, prefix=prefix))
-            if not self._dry_run and blobs:
-                for offset in range(0, len(blobs), DELETE_BATCH_LIMIT):
-                    batch = blobs[offset : offset + DELETE_BATCH_LIMIT]
-                    for blob in batch:
-                        self.debug(f"Deleting blob: {blob.name}")
-                        self._gcs_pragmatic_delete(blob)
-                self._post_cloud_delete_wait(scheme)
-                if list(self._client.list_blobs(container, prefix=prefix)):
-                    self.debug("GCS delete incomplete, retrying")
-                    raise GOEDfsDeleteNotComplete
-        return True
-
-    def _s3_blob_exists(self, container: str, path: str) -> bool:
-        s3_object = self._client.Object(container, path)
-        try:
-            s3_object.get()
-            return True
-        except self._client.meta.client.exceptions.NoSuchKey:
-            return False
-
-    def _s3_list_by_prefix(self, container: str, path: str, recursive: bool = False) -> dict[str, dict[str, Any]]:
-        logger.info("_list_by_prefix(%s, %s)", container, path)
-        matched_entries: dict[str, dict[str, Any]] = {}
-        if self._client:
-            s3_client = self._client.meta.client
-            paginator = s3_client.get_paginator("list_objects_v2")
-            pages = (
-                paginator.paginate(Bucket=container, Prefix=path)
-                if recursive
-                else paginator.paginate(Bucket=container, Prefix=path, Delimiter=URI_SEP)
-            )
-            for resp in pages:
-                for subdir in resp.get("CommonPrefixes") or []:
-                    matched_entries[subdir["Prefix"]] = {
-                        "length": 0,
-                        "permission": None,
-                        "type": DFS_TYPE_DIRECTORY,
-                    }
-                for subobj in resp.get("Contents") or []:
-                    matched_entries[subobj["Key"]] = {
-                        "length": subobj["Size"],
-                        "permission": None,
-                        "type": DFS_TYPE_FILE,
-                    }
-        return matched_entries
-
-    def _s3_delete(self, scheme: str, container: str, path: str, dfs_path: str, *, recursive: bool) -> bool | None:
-        if not recursive or (self._stat_uri_impl(dfs_path) or {}).get("type") == DFS_TYPE_FILE:
-            if self._dry_run:
-                return None
-            self._client.Object(container, path).delete()
-            self._post_cloud_delete_wait(scheme)
-            if self._stat_uri_impl(dfs_path):
-                self.debug("S3 delete incomplete, retrying")
-                raise GOEDfsDeleteNotComplete
-        else:
-            self.debug(f"Recursive delete using directory prefix: {path}")
-            prefix = path if path.endswith(URI_SEP) else path + URI_SEP
-            objects = self._s3_list_by_prefix(container, prefix, recursive=True)
-            if self._dry_run or not objects:
-                return None
-            all_keys = list(objects.keys())
-            s3_bucket = self._client.Bucket(container)
-            for offset in range(0, len(all_keys), DELETE_BATCH_LIMIT):
-                chunk_keys = all_keys[offset : offset + DELETE_BATCH_LIMIT]
-                delete_request = [{"Key": key} for key in chunk_keys]
-                delete_response = s3_bucket.delete_objects(Delete={"Objects": delete_request})
-                if delete_response and delete_response.get("Errors"):
-                    problem_keys = [err["Key"] for err in delete_response["Errors"]]
-                    raise GOEDfsException(f"Errors deleting following objects from S3: {problem_keys!s}")
-            self._post_cloud_delete_wait(scheme)
-            if self._s3_list_by_prefix(container, prefix, recursive=True):
-                self.debug("S3 delete incomplete, retrying")
-                raise GOEDfsDeleteNotComplete
-        return True
-
-    def _azure_container_exists(self, container: str) -> bool:
-        buckets = self._client.list_containers(name_starts_with=container)
-        return bool([_.name for _ in buckets if _.name == container])
-
-    def _azure_list_blobs(self, container: str, prefix: str, recursive: bool = False) -> list[Any]:
-        container_client = self._client.get_container_client(container)
-        if recursive:
-            return list(container_client.list_blobs(name_starts_with=prefix))
-        return list(container_client.walk_blobs(name_starts_with=prefix, delimiter=URI_SEP))
-
-    def _azure_list_blob_names(self, container: str, prefix: str, recursive: bool = False) -> list[str]:
-        return [_.name for _ in self._azure_list_blobs(container, prefix, recursive=recursive)]
-
-    def _azure_blob_exists(self, container: str, path: str) -> bool:
-        blobs = self._azure_list_blob_names(container, path)
-        return any(_ == path for _ in blobs)
-
-    def _azure_pragmatic_delete(self, container: str, path: str) -> None:
-        try:
-            container_client = self._client.get_container_client(container)
-            container_client.delete_blob(path)
-        except ResourceNotFoundError:
-            self.debug(f"delete_blob({container}, {path}) returned 404 (ResourceNotFoundError), accepting as deleted")
-
-    def _azure_delete(self, scheme: str, container: str, path: str, dfs_path: str, *, recursive: bool) -> bool | None:
-        if self._dry_run:
-            return None
-        if not recursive or (self._stat_uri_impl(dfs_path) or {}).get("type") == DFS_TYPE_FILE:
-            if not self._azure_blob_exists(container, path):
-                return None
-            self._azure_pragmatic_delete(container, path)
-            self._post_cloud_delete_wait(scheme)
-            if self._azure_blob_exists(container, path):
-                self.debug("Azure delete incomplete, retrying")
-                raise GOEDfsDeleteNotComplete
-        else:
-            prefix = path if path.endswith(URI_SEP) else path + URI_SEP
-            found_files = False
+    def _put_bytes_payload(
+        self,
+        store: Any,
+        key: str,
+        payload: bytes,
+        *,
+        overwrite: bool,
+        conflict_label: str,
+        scheme: str = OFFLOAD_FS_SCHEME_FILE,
+    ) -> None:
+        """Write bytes to store, raising GOEDfsException when overwrite=False conflicts."""
+        target_store, qualified_key = self._unwrap_store_and_key(store, key)
+        if isinstance(target_store, ObjectStoreBase):
             try:
-                blobs_pending_delete = self._azure_list_blob_names(container, prefix, recursive=True)
-            except HttpResponseError as exc:
-                if "try again after some time" in str(exc):
-                    raise GOEAzureTryAgainException from exc
-                raise
+                target_store.write_bytes_sync(qualified_key, payload, overwrite=overwrite)
+            except (PreconditionError, FileExistsError) as exc:
+                raise GOEDfsException(f"Cannot write to existing file: {conflict_label}") from exc
+            return
+        kms_kwargs = self._write_kms_kwargs(target_store, scheme)
+        try:
+            target_store.put(qualified_key, payload, if_not_exists=not overwrite, **kms_kwargs)
+        except (PreconditionError, FileExistsError) as exc:
+            raise GOEDfsException(f"Cannot write to existing file: {conflict_label}") from exc
 
-            if scheme.lower() in (OFFLOAD_FS_SCHEME_ABFS, OFFLOAD_FS_SCHEME_ABFSS):
-                blobs_pending_delete = list(reversed(blobs_pending_delete))
-            if prefix not in blobs_pending_delete:
-                blobs_pending_delete.append(prefix)
-            if prefix.rstrip(URI_SEP) not in blobs_pending_delete:
-                blobs_pending_delete.append(prefix.rstrip(URI_SEP))
+    def _put_file_payload(
+        self,
+        store: Any,
+        key: str,
+        local_path: str,
+        *,
+        overwrite: bool,
+        conflict_label: str,
+        scheme: str = OFFLOAD_FS_SCHEME_FILE,
+    ) -> None:
+        """Upload local_path to store using put_file or conditional put/open_writer when overwrite=False."""
+        target_store, qualified_key = self._unwrap_store_and_key(store, key)
+        source = Path(local_path)
+        if isinstance(target_store, ObjectStoreBase):
+            try:
+                target_store.write_bytes_sync(qualified_key, source.read_bytes(), overwrite=overwrite)
+            except (PreconditionError, FileExistsError) as exc:
+                raise GOEDfsException(f"Cannot copy file over existing file: {conflict_label}") from exc
+            return
+        kms_kwargs = self._write_kms_kwargs(target_store, scheme)
+        if overwrite:
+            target_store.put_file(qualified_key, source, **kms_kwargs)
+            return
+        try:
+            if source.stat().st_size <= STREAMING_UPLOAD_THRESHOLD_BYTES:
+                target_store.put(qualified_key, source.read_bytes(), if_not_exists=True, **kms_kwargs)
+            else:
+                with (
+                    source.open("rb") as reader,
+                    target_store.open_writer(qualified_key, if_not_exists=True, **kms_kwargs) as writer,
+                ):
+                    shutil.copyfileobj(reader, writer, length=STREAMING_UPLOAD_THRESHOLD_BYTES)
+        except (PreconditionError, FileExistsError) as exc:
+            raise GOEDfsException(f"Cannot copy file over existing file: {conflict_label}") from exc
 
-            for offset in range(0, len(blobs_pending_delete), DELETE_BATCH_LIMIT):
-                batch = blobs_pending_delete[offset : offset + DELETE_BATCH_LIMIT]
-                for blob_name in batch:
-                    if self._azure_blob_exists(container, blob_name):
-                        found_files = True
-                        self._azure_pragmatic_delete(container, blob_name)
-                    elif scheme.lower() in (OFFLOAD_FS_SCHEME_ABFS, OFFLOAD_FS_SCHEME_ABFSS):
-                        if (self._stat_uri_impl(self.gen_uri(scheme, container, blob_name)) or {}).get(
-                            "type"
-                        ) == DFS_TYPE_DIRECTORY:
-                            found_files = True
-                            try:
-                                self._azure_pragmatic_delete(container, blob_name.rstrip("/"))
-                            except HttpResponseError as exc:
-                                if "DirectoryIsNotEmpty" not in str(exc):
-                                    raise
-                    self._post_cloud_delete_wait(scheme)
-            if found_files and self._azure_list_blob_names(container, prefix, recursive=True):
-                raise GOEDfsDeleteNotComplete
-        return True
+    def _download_from_store(self, store: Any, key: str, local_path: str, *, missing_label: str) -> None:
+        """Download key from store into local_path via get_file."""
+        target_store, qualified_key = self._unwrap_store_and_key(store, key)
+        try:
+            if isinstance(target_store, ObjectStoreBase):
+                Path(local_path).write_bytes(target_store.read_bytes_sync(qualified_key))
+            else:
+                target_store.get_file(qualified_key, local_path)
+        except FileNotFoundError as exc:
+            raise GOEDfsException(f"Cannot download non-existent file: {missing_label}") from exc
 
+    def _get_bytes_from_store(self, store: Any, key: str, *, missing_label: str) -> bytes:
+        """Read bytes for key from store via get."""
+        target_store, qualified_key = self._unwrap_store_and_key(store, key)
+        try:
+            if isinstance(target_store, ObjectStoreBase):
+                return target_store.read_bytes_sync(qualified_key)
+            raw: bytes = target_store.get(qualified_key)
+            return raw
+        except FileNotFoundError as exc:
+            raise GOEDfsException(f"Cannot download non-existent file: {missing_label}") from exc
 
-__all__ = [
-    "AZURE_STORAGE_SCHEMES",
-    "CLOUD_STORAGE_SCHEMES",
-    "DELETE_BATCH_LIMIT",
-    "DFS_RETRY_TIMEOUT",
-    "DFS_TYPE_DIRECTORY",
-    "DFS_TYPE_FILE",
-    "GOE_DFS_AZURE",
-    "GOE_DFS_GCS",
-    "GOE_DFS_LOCAL",
-    "GOE_DFS_S3",
-    "OFFLOAD_FS_SCHEME_ABFS",
-    "OFFLOAD_FS_SCHEME_ABFSS",
-    "OFFLOAD_FS_SCHEME_ADL",
-    "OFFLOAD_FS_SCHEME_AZ",
-    "OFFLOAD_FS_SCHEME_FILE",
-    "OFFLOAD_FS_SCHEME_GS",
-    "OFFLOAD_FS_SCHEME_S3",
-    "OFFLOAD_FS_SCHEME_S3A",
-    "OFFLOAD_FS_SCHEME_WASB",
-    "OFFLOAD_FS_SCHEME_WASBS",
-    "S3_STORAGE_SCHEMES",
-    "URI_SEP",
-    "FSSpecBackend",
-    "GOEAzureTryAgainException",
-    "GOEDfsDeleteError",
-    "GOEDfsDeleteNotComplete",
-    "GOEDfsException",
-    "LocalStore",
-    "ObStoreBackend",
-    "ObjectStoreBase",
-    "StagingStorageService",
-    "StorageObjectStat",
-    "azure_fq_container_name",
-    "gen_fs_uri",
-    "storage_registry",
-    "uri_component_split",
-]
+    def _head_size(self, store: Any, key: str) -> int | None:
+        """Return exact object byte length via head(key), or None when absent."""
+        target_store, qualified_key = self._unwrap_store_and_key(store, key)
+        try:
+            if isinstance(target_store, ObjectStoreBase):
+                meta_dict = target_store.get_metadata_sync(qualified_key)
+                raw_size = meta_dict.get("size", 0)
+                return int(raw_size) if isinstance(raw_size, (int, float, str)) else 0
+            meta: ObjectMeta = target_store.head(qualified_key)
+            return int(meta.size)
+        except FileNotFoundError:
+            return None
+
+    def _has_prefix_entries(self, store: Any, prefix: str, *, limit: int = 2) -> bool:
+        """Probe whether at least one object exists beneath prefix using bounded list_page(limit=2)."""
+        target_store, qualified_prefix = self._unwrap_store_and_key(store, prefix)
+        if isinstance(target_store, ObjectStoreBase):
+            return bool(target_store.list_objects_sync(prefix=qualified_prefix, max_results=limit)[:limit])
+        items, _ = target_store.list_page(qualified_prefix, limit=limit)
+        return bool(items)
+
+    def _list_all_keys(self, store: Any, prefix: str) -> list[str]:
+        """List all object keys matching prefix."""
+        target_store, qualified_prefix, base_prefix = self._unwrap_store_with_base(store, prefix)
+        if isinstance(target_store, ObjectStoreBase):
+            return [str(item) for item in target_store.list_objects_sync(prefix=qualified_prefix)]
+        items: list[ObjectMeta] = target_store.list(qualified_prefix)
+        return [self._strip_base_prefix(item.path, base_prefix) for item in items]
+
+    def _collect_prefix_keys(self, store: Any, prefix: str) -> list[str]:
+        """Paginate matching object keys in DELETE_BATCH_LIMIT pages."""
+        target_store, qualified_prefix, base_prefix = self._unwrap_store_with_base(store, prefix)
+        if isinstance(target_store, ObjectStoreBase):
+            return [str(item) for item in target_store.list_objects_sync(prefix=qualified_prefix)]
+        collected: list[str] = []
+        cursor: str | None = None
+        while True:
+            page, cursor = target_store.list_page(qualified_prefix, cursor=cursor, limit=DELETE_BATCH_LIMIT)
+            if not page:
+                break
+            collected.extend(self._strip_base_prefix(item.path, base_prefix) for item in page)
+            if cursor is None:
+                break
+        return collected
+
+    def _delete_single_key(self, store: Any, key: str) -> None:
+        """Delete a single object key from store."""
+        target_store, qualified_key = self._unwrap_store_and_key(store, key)
+        if isinstance(target_store, ObjectStoreBase):
+            target_store.delete_sync(qualified_key)
+            return
+        target_store.delete(qualified_key)
+
+    def _delete_batch(self, store: Any, batch: list[str]) -> None:
+        """Delete a bounded batch of at most DELETE_BATCH_LIMIT keys via SyncObjectStore.delete_many."""
+        target_store, _, base_prefix = self._unwrap_store_with_base(store, "")
+        qualified_batch = [f"{base_prefix}/{item}".strip("/") if base_prefix else item for item in batch]
+        if not qualified_batch:
+            return
+        if isinstance(target_store, ObjectStoreBase):
+            for key in qualified_batch:
+                target_store.delete_sync(key)
+            return
+        target_store.delete_many(qualified_batch, batch_size=DELETE_BATCH_LIMIT)
+
+    def _probe_store_root(self, store: Any) -> None:
+        """Issue a single-key root page probe to verify container reachability."""
+        target_store, qualified_prefix = self._unwrap_store_and_key(store, "")
+        if isinstance(target_store, ObjectStoreBase):
+            target_store.list_objects_sync(prefix=qualified_prefix, max_results=1)
+            return
+        target_store.list_page(qualified_prefix, limit=1)
+
+    def _require_store(
+        self,
+        scheme: str,
+        container: str,
+        *,
+        raw_netloc: str = "",
+        uri_account: str | None = None,
+    ) -> Any:
+        """Resolve an active store or raise GOEDfsException if disconnected or unsupported."""
+        norm_scheme = scheme.lower()
+        if norm_scheme not in OBJECT_STORE_SCHEMES:
+            raise GOEDfsException(f"Unsupported storage scheme: {scheme}")
+        store = self._resolve_store(
+            norm_scheme,
+            container,
+            raw_netloc=raw_netloc,
+            uri_account=uri_account,
+            create_if_missing=not self._do_not_connect,
+        )
+        if store is None:
+            raise GOEDfsException(f"Storage service is not connected for {scheme}://{raw_netloc or container}")
+        return store
+
+    def _resolve_store(
+        self,
+        scheme: str,
+        container: str,
+        *,
+        raw_netloc: str = "",
+        uri_account: str | None = None,
+        create_if_missing: bool = True,
+    ) -> Any:
+        """Resolve an injected override, explicit store, or cached SyncObjectStore for (scheme, container)."""
+        norm_scheme = scheme.lower()
+        if raw_netloc:
+            raw_key = f"{norm_scheme}://{raw_netloc}"
+            if raw_key in self._backend_overrides:
+                return self._backend_overrides[raw_key]
+        if container:
+            uri_key = f"{norm_scheme}://{container}"
+            if uri_key in self._backend_overrides:
+                return self._backend_overrides[uri_key]
+        if norm_scheme in self._backend_overrides:
+            return self._backend_overrides[norm_scheme]
+
+        if (
+            self._client is not None
+            and self._client is not self._auto_client
+            and self._client is not self._backend_store
+        ):
+            return self._client
+
+        if (
+            norm_scheme != OFFLOAD_FS_SCHEME_FILE
+            and self._backend_store is not None
+            and self._backend_store is not self._auto_backend_store
+        ):
+            return self._backend_store
+
+        if norm_scheme not in OBJECT_STORE_SCHEMES or not container:
+            return None
+
+        canonical = self._canonical_store_scheme(norm_scheme)
+        cache_id = f"{container}@{uri_account}" if uri_account else container
+        cached = self._stores.get((canonical, cache_id))
+        if cached is not None or not create_if_missing:
+            return cached
+
+        built = self._build_sync_store(norm_scheme, container, uri_account=uri_account)
+        self._stores[(canonical, cache_id)] = built
+        return built
+
+    def _get_or_create_local_store(self) -> SyncObjectStore:
+        """Return the cached LocalConfig SyncObjectStore rooted at self._local_root."""
+        cache_key = ("file", str(self._local_root))
+        existing = self._stores.get(cache_key)
+        if existing is not None:
+            return existing
+        store = SyncObjectStore.from_config(LocalConfig(root=self._local_root, create_dirs=False))
+        self._stores[cache_key] = store
+        return store
+
+    def _build_sync_store(
+        self,
+        scheme: str,
+        container: str,
+        *,
+        uri_account: str | None = None,
+    ) -> SyncObjectStore:
+        """Construct a provider-typed SyncObjectStore for scheme and container."""
+        try:
+            if scheme == OFFLOAD_FS_SCHEME_GS:
+                auth_opts = build_gcp_auth_options(self._config)
+                token_cache = self._ensure_gcp_token_cache()
+                gcs_cfg = GCSConfig(
+                    bucket=container,
+                    application_credentials=auth_opts.get("application_credentials_path"),
+                    target_service_account=auth_opts.get("target_service_account"),
+                    quota_project_id=auth_opts.get("quota_project_id"),
+                    endpoint=self._config_only("gcs_endpoint"),
+                    kms_key_name=self._resolve_gcs_kms_key_name(),
+                )
+                return SyncObjectStore.from_config(gcs_cfg, token_cache=token_cache)
+
+            if scheme in S3_STORAGE_SCHEMES:
+                region = (
+                    self._config_or_env("aws_region", "AWS_REGION")
+                    or self._config_or_env("s3_region", "AWS_DEFAULT_REGION")
+                    or "us-east-1"
+                )
+                endpoint = self._config_or_env("s3_endpoint", "AWS_ENDPOINT_URL_S3") or self._config_or_env(
+                    "aws_endpoint_url", "AWS_ENDPOINT_URL"
+                )
+                s3_cfg = S3Config(
+                    bucket=container,
+                    region=region,
+                    endpoint=endpoint,
+                    access_key_id=self._config_or_env("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
+                    secret_access_key=self._config_or_env("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
+                    session_token=self._config_or_env("aws_session_token", "AWS_SESSION_TOKEN"),
+                    allow_http=bool(endpoint and endpoint.startswith("http://")),
+                )
+                return SyncObjectStore.from_config(s3_cfg)
+
+            if scheme in AZURE_STORAGE_SCHEMES:
+                account = (
+                    uri_account
+                    or self._azure_account_name
+                    or self._config_or_env("offload_fs_azure_account_name", "OFFLOAD_FS_AZURE_ACCOUNT_NAME")
+                    or self._config_or_env("azure_storage_account", "AZURE_STORAGE_ACCOUNT_NAME")
+                    or os.environ.get("AZURE_STORAGE_ACCOUNT")
+                )
+                if not account:
+                    raise GOEDfsException("Azure storage account name is required")
+                access_key = (
+                    self._azure_account_key
+                    or self._config_or_env("offload_fs_azure_account_key", "OFFLOAD_FS_AZURE_ACCOUNT_KEY")
+                    or os.environ.get("AZURE_STORAGE_ACCESS_KEY")
+                    or os.environ.get("AZURE_STORAGE_KEY")
+                )
+                endpoint = self._config_or_env("azure_endpoint", "AZURE_STORAGE_ENDPOINT")
+                if (
+                    endpoint is None
+                    and self._azure_account_domain
+                    and self._azure_account_domain
+                    not in (
+                        ".blob.core.windows.net",
+                        ".dfs.core.windows.net",
+                    )
+                ):
+                    endpoint = f"https://{account}{self._azure_account_domain}"
+                az_cfg = AzureConfig(
+                    container=container,
+                    account=account,
+                    access_key=access_key,
+                    sas_token=self._config_or_env("azure_sas_token", "AZURE_STORAGE_SAS_TOKEN"),
+                    tenant_id=self._config_or_env("azure_tenant_id", "AZURE_TENANT_ID"),
+                    client_id=self._config_or_env("azure_client_id", "AZURE_CLIENT_ID"),
+                    client_secret=self._config_or_env("azure_client_secret", "AZURE_CLIENT_SECRET"),
+                    endpoint=endpoint,
+                )
+                return SyncObjectStore.from_config(az_cfg)
+
+            if scheme == OFFLOAD_FS_SCHEME_OCI:
+                namespace = uri_account or self._config_or_env("oci_namespace", "OCI_NAMESPACE")
+                region = self._config_or_env("oci_region", "OCI_REGION") or "us-ashburn-1"
+                endpoint = self._config_or_env("oci_endpoint", "OCI_ENDPOINT")
+                par_token = self._config_or_env("oci_par_token", "OCI_PAR_TOKEN")
+                par_url_prefix = self._config_or_env("oci_par_url_prefix", "OCI_PAR_URL_PREFIX")
+                if namespace:
+                    oci_cfg = OCIConfig(
+                        bucket=container,
+                        namespace=namespace,
+                        region=region,
+                        tenancy_ocid=self._config_or_env("oci_tenancy_ocid", "OCI_TENANCY_OCID"),
+                        user_ocid=self._config_or_env("oci_user_ocid", "OCI_USER_OCID"),
+                        fingerprint=self._config_or_env("oci_fingerprint", "OCI_FINGERPRINT"),
+                        private_key_pem=self._config_or_env("oci_private_key_pem", "OCI_PRIVATE_KEY_PEM"),
+                        private_key_path=self._config_or_env("oci_private_key_path", "OCI_PRIVATE_KEY_PATH"),
+                        par_token=par_token,
+                        par_url_prefix=par_url_prefix,
+                        endpoint=endpoint,
+                    )
+                    return SyncObjectStore.from_config(oci_cfg)
+                oci_opts: dict[str, str] = {"region": region}
+                if endpoint:
+                    oci_opts["endpoint"] = endpoint
+                if par_token:
+                    oci_opts["par_token"] = par_token
+                if par_url_prefix:
+                    oci_opts["par_url_prefix"] = par_url_prefix
+                return SyncObjectStore(f"oci://{container}", options=oci_opts)
+
+            if scheme == OFFLOAD_FS_SCHEME_R2:
+                account_id = (
+                    uri_account
+                    or self._config_or_env("r2_account_id", "R2_ACCOUNT_ID")
+                    or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+                )
+                access_key_id = self._config_or_env("r2_access_key_id", "R2_ACCESS_KEY_ID")
+                secret_access_key = self._config_or_env("r2_secret_access_key", "R2_SECRET_ACCESS_KEY")
+                endpoint = self._config_or_env("r2_endpoint", "R2_ENDPOINT")
+                if account_id:
+                    r2_cfg = R2Config(
+                        bucket=container,
+                        account_id=account_id,
+                        access_key_id=access_key_id,
+                        secret_access_key=secret_access_key,
+                        jurisdiction=self._config_or_env("r2_jurisdiction", "R2_JURISDICTION"),
+                        custom_domain=self._config_or_env("r2_custom_domain", "R2_CUSTOM_DOMAIN"),
+                        endpoint=endpoint,
+                        allow_http=bool(endpoint and endpoint.startswith("http://")),
+                    )
+                    return SyncObjectStore.from_config(r2_cfg)
+                r2_opts: dict[str, str] = {}
+                if access_key_id:
+                    r2_opts["access_key_id"] = access_key_id
+                if secret_access_key:
+                    r2_opts["secret_access_key"] = secret_access_key
+                if endpoint:
+                    r2_opts["endpoint"] = endpoint
+                    if endpoint.startswith("http://"):
+                        r2_opts["allow_http"] = "true"
+                return SyncObjectStore(f"r2://{container}", options=r2_opts or None)
+        except GOEDfsException:
+            raise
+        except (ImproperConfigurationError, RuntimeError, ValueError, OSError) as exc:
+            raise GOEDfsException(str(exc)) from exc
+
+        raise GOEDfsException(f"Unsupported storage scheme: {scheme}")
+
+    def _ensure_gcp_token_cache(self) -> SyncGcpTokenCache:
+        """Resolve and memoize the shared SyncGcpTokenCache for GCS operations."""
+        if self._gcp_token_cache is None:
+            self._gcp_token_cache = build_gcp_token_cache(self._config)
+        return self._gcp_token_cache
+
+    def _config_only(self, attribute: str) -> str | None:
+        """Read an optional string attribute from self._config."""
+        raw = getattr(self._config, attribute, None) if self._config is not None else None
+        return raw if isinstance(raw, str) and raw else None
+
+    def _config_or_env(self, attribute: str, env_name: str) -> str | None:
+        """Read an optional string setting from self._config or os.environ."""
+        configured = self._config_only(attribute)
+        if configured is not None:
+            return configured
+        env_val = os.environ.get(env_name)
+        return env_val if env_val else None
+
+    def _resolve_gcs_kms_key_name(self) -> str | None:
+        """Return the configured Cloud KMS resource name for GCS CMEK writes, expanding ring parts when set."""
+        key_name = self._google_kms_key_name
+        if not key_name:
+            return None
+        if key_name.startswith("projects/"):
+            return key_name
+        location = self._config_only("google_kms_key_ring_location")
+        ring = self._config_only("google_kms_key_ring_name")
+        project = (
+            self._config_only("google_kms_key_ring_project")
+            or self._config_or_env("google_cloud_project", "GOOGLE_CLOUD_PROJECT")
+            or self._config_or_env("bigquery_dataset_project", "BIGQUERY_DATASET_PROJECT")
+        )
+        if project and location and ring:
+            return f"projects/{project}/locations/{location}/keyRings/{ring}/cryptoKeys/{key_name}"
+        return key_name
+
+    def _write_kms_kwargs(self, target_store: Any, scheme: str) -> dict[str, str]:
+        """Return per-write kms_key_name kwargs when writing to a GCS store with CMEK configured."""
+        if scheme != OFFLOAD_FS_SCHEME_GS or getattr(target_store, "scheme", None) != OFFLOAD_FS_SCHEME_GS:
+            return {}
+        kms_key = self._resolve_gcs_kms_key_name()
+        return {"kms_key_name": kms_key} if kms_key else {}
+
+    @staticmethod
+    def _canonical_store_scheme(scheme: str) -> str:
+        """Map GOE scheme aliases onto canonical SyncObjectStore scheme names."""
+        if scheme in S3_STORAGE_SCHEMES:
+            return OFFLOAD_FS_SCHEME_S3
+        if scheme in AZURE_STORAGE_SCHEMES:
+            return OFFLOAD_FS_SCHEME_AZ
+        return scheme
+
+    @staticmethod
+    def _unwrap_store_and_key(store: Any, key: str) -> tuple[Any, str]:
+        """Unwrap ObjectStoreBackend into its underlying SyncObjectStore and base_path-qualified key."""
+        if isinstance(store, ObjectStoreBackend):
+            base = store.base_path
+            if base:
+                qualified = f"{base}/{key.lstrip('/')}".rstrip("/")
+                if key.endswith(URI_SEP) and qualified:
+                    qualified += URI_SEP
+                return store.sync_store, qualified
+            return store.sync_store, key
+        return store, key
+
+    @staticmethod
+    def _unwrap_store_with_base(store: Any, prefix: str) -> tuple[Any, str, str]:
+        """Unwrap ObjectStoreBackend returning (underlying_store, qualified_prefix, base_path)."""
+        if isinstance(store, ObjectStoreBackend):
+            base = store.base_path
+            if base:
+                if not prefix:
+                    return store.sync_store, f"{base}/", base
+                qualified = f"{base}/{prefix.lstrip('/')}"
+                return store.sync_store, qualified, base
+            return store.sync_store, prefix, ""
+        return store, prefix, ""
+
+    @staticmethod
+    def _strip_base_prefix(path: str, base_prefix: str) -> str:
+        """Strip a configured ObjectStoreBackend base_path prefix from a listed key."""
+        if base_prefix and path.startswith(f"{base_prefix}/"):
+            return path[len(base_prefix) + 1 :]
+        return path
