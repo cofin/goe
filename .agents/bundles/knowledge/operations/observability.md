@@ -48,7 +48,7 @@ GOE provides an opt-in, zero-cost-by-default OpenTelemetry observability layer (
 
 - **Dependency Split (`pyproject.toml`)**:
   - `opentelemetry-api>=1.40.0` is a lightweight core dependency.
-  - `vertebra-core[opentelemetry]>=0.8.0`, `opentelemetry-sdk>=1.40.0`, `opentelemetry-exporter-otlp-proto-grpc>=1.40.0`, and `opentelemetry-exporter-otlp-proto-http>=1.40.0` reside in the optional `otel` extra (`uv sync --extra otel`).
+  - `vertebra-core[opentelemetry]>=0.9.0`, `opentelemetry-sdk>=1.40.0`, `opentelemetry-exporter-otlp-proto-grpc>=1.40.0`, and `opentelemetry-exporter-otlp-proto-http>=1.40.0` reside in the optional `otel` extra (`uv sync --extra otel`).
 - **Disabled Path (`GOE_OTEL_ENABLED=false`, Default)**:
   - `ObservabilityRuntime` (`src/goe/observability/runtime.py`) returns `NoOpTracerProvider` and `NoOpMeterProvider` without importing `opentelemetry.sdk`.
   - No background threads start, no network sockets open, and Oracle session attributes (`V$SESSION.CLIENT_INFO`), SQL text, subprocess environments, Spark properties, BigQuery labels, and `.log` text output remain unchanged.

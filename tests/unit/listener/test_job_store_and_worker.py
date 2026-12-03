@@ -770,7 +770,7 @@ async def test_stale_ack_after_release_and_reclaim_does_not_clobber_worker_b() -
     assert len(envelopes_b) == 1
     assert envelopes_b[0].attempt == 1
 
-    await backend_a.ack(envelopes_a[0])
+    assert await backend_a.ack(envelopes_a[0]) is False
 
     after_stale_ack = store.get_job_by_execution_id("exec-reclaim-1")
     assert after_stale_ack is not None
@@ -778,7 +778,7 @@ async def test_stale_ack_after_release_and_reclaim_does_not_clobber_worker_b() -
     assert after_stale_ack.worker_id == "worker-b"
     assert "SH.RECLAIMED" in state["unique_keys"]
 
-    await backend_b.ack(envelopes_b[0])
+    assert await backend_b.ack(envelopes_b[0]) is True
     completed = store.get_job_by_execution_id("exec-reclaim-1")
     assert completed is not None
     assert completed.status is JobState.SUCCEEDED
@@ -822,17 +822,23 @@ async def test_base_worker_runner_lame_duck_drains_cooperatively_and_close_relea
         heartbeat_interval_seconds=30.0,
         lame_duck=lame_duck,
     )
+    assert isinstance(plugin.service.backend, GOECommandQueueBackend)
+    assert not hasattr(plugin.service.backend, "_settled_jobs")
+    assert plugin.service.config.on_drain == plugin.service.backend.on_drain
     base_runner = WorkerRunner(
         WorkerRunner.parse_lanes("io", "1", drain_timeout_s=5.0),
         queue_service=plugin.service,
         lame_duck=lame_duck,
     )
+    assert base_runner.on_drain == plugin.service.backend.on_drain
 
     run_task = asyncio.create_task(base_runner.run(install_signal_handlers=False, poll_interval_s=0.01))
     await asyncio.wait_for(started.wait(), timeout=2.0)
     lame_duck.enter_lame_duck()
     await base_runner.stop()
     await asyncio.wait_for(run_task, timeout=2.0)
+    assert base_runner.metrics["io"].released_total == 1
+    assert base_runner.metrics["io"].processed_total == 0
 
     drained = store.get_job_by_execution_id("exec-base-drain")
     assert drained is not None

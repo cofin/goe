@@ -317,11 +317,16 @@ def test_arrow_strategy_creates_and_closes_ephemeral_sync_client_when_omitted(
         "appended_rows": 2,
         "write_stream": "projects/bq-project/datasets/target_ds/tables/orders/streams/ephemeral",
     }
+    shared_cache = object()
     with (
         patch(
             "goe.offload.bigquery.ingest_strategy.build_gcp_auth_options",
             return_value={"allow_ambient_adc": "true"},
         ) as auth_mock,
+        patch(
+            "goe.offload.bigquery.ingest_strategy.build_gcp_token_cache",
+            return_value=shared_cache,
+        ) as token_cache_mock,
         patch(
             "goe.offload.bigquery.ingest_strategy.SyncBigQueryClient",
             return_value=ephemeral_client,
@@ -340,11 +345,52 @@ def test_arrow_strategy_creates_and_closes_ephemeral_sync_client_when_omitted(
         )
     assert result.output_rows == 2
     auth_mock.assert_called_once_with()
+    token_cache_mock.assert_called_once_with()
     client_cls.assert_called_once_with(
         project_id="bq-project",
         labels=expected_labels,
         auth_options={"allow_ambient_adc": "true"},
+        token_cache=shared_cache,
     )
+    ephemeral_client.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("strategy_cls", [DirectArrowUploadStrategy, StorageWriteStreamStrategy])
+def test_arrow_strategies_forward_explicit_token_cache_to_ephemeral_client(
+    strategy_cls: type[DirectArrowUploadStrategy | StorageWriteStreamStrategy],
+) -> None:
+    """Explicit token_cache is forwarded directly to SyncBigQueryClient without calling build_gcp_token_cache()."""
+    ephemeral_client = MagicMock()
+    ephemeral_client.append_arrow.return_value = {
+        "appended_rows": 1,
+        "write_stream": "projects/bq-project/datasets/target_ds/tables/orders/streams/explicit-tc",
+    }
+    explicit_cache = object()
+    with (
+        patch(
+            "goe.offload.bigquery.ingest_strategy.build_gcp_auth_options",
+            return_value={"allow_ambient_adc": "true"},
+        ),
+        patch("goe.offload.bigquery.ingest_strategy.build_gcp_token_cache") as token_cache_mock,
+        patch(
+            "goe.offload.bigquery.ingest_strategy.SyncBigQueryClient",
+            return_value=ephemeral_client,
+        ) as client_cls,
+    ):
+        result = strategy_cls().execute(
+            BigQueryLoadRequest(
+                project="bq-project",
+                dataset="target_ds",
+                table="orders",
+                arrow_source=pa.table({"id": [99]}),
+                write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+            ),
+            bq_client=None,
+            token_cache=explicit_cache,
+        )
+    assert result.output_rows == 1
+    token_cache_mock.assert_not_called()
+    assert client_cls.call_args.kwargs["token_cache"] is explicit_cache
     ephemeral_client.close.assert_called_once_with()
 
 

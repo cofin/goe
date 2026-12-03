@@ -11,8 +11,8 @@ from contextlib import contextmanager
 from typing import Any, Literal
 
 from packaging.version import Version
+from vertebra._duckdb import DatabaseError as DuckDBClientError
 from vertebra._duckdb import SyncDuckDBClient, SyncDuckDBCursor
-from vertebra.db import DatabaseError as DuckDBClientError
 from vertebra.db.adapters.duckdb import DuckDBConfig, DuckDBCore, DuckDBSecretConfig
 from vertebra.storage import SyncGcsBearerSecretProvider
 
@@ -177,8 +177,7 @@ class CloudStorageSecretSpec(FrozenBaseStruct, frozen=True, kw_only=True, gc=Tru
             if not isinstance(candidate, Mapping):
                 raise TypeError(f"DuckDB secret {secret_config.name!r} provider must return a mapping")
             dynamic_values = candidate
-        ddl = secret_config.to_create_secret_sql(dynamic_values)
-        return ddl.replace("CREATE OR REPLACE SECRET ", "CREATE OR REPLACE TEMPORARY SECRET ", 1) + ";"
+        return f"{secret_config.to_create_secret_sql(dynamic_values)};"
 
 
 class DuckDBSessionConfig(FrozenBaseStruct, frozen=True, kw_only=True):

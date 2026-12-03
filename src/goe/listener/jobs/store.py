@@ -2613,14 +2613,28 @@ class GOEQueueBackend:
             entries = await self._claim_entries(lane_names, limit=batch_size)
         return [_entry_to_envelope(entry, receipt_handle=f"{entry.job_id}:{entry.attempt}") for entry in entries]
 
-    async def ack(self, envelope: TaskEnvelope) -> None:
+    async def ack(self, envelope: TaskEnvelope) -> bool:
         """Acknowledge successful execution of envelope fenced by consumer worker_id."""
         worker_id = self._config.consumer_name
         if self._async_store is not None:
-            await self._async_store.ack(envelope.task_id, attempt=envelope.attempt, worker_id=worker_id)
-            return
+            return await self._async_store.ack(envelope.task_id, attempt=envelope.attempt, worker_id=worker_id)
         assert self._sync_store is not None
-        await asyncio.to_thread(self._sync_store.ack, envelope.task_id, attempt=envelope.attempt, worker_id=worker_id)
+        return await asyncio.to_thread(
+            self._sync_store.ack,
+            envelope.task_id,
+            attempt=envelope.attempt,
+            worker_id=worker_id,
+        )
+
+    async def release(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed envelope to ready without incrementing ATTEMPT for QueueService cancellation release."""
+        del delay_seconds
+        return await self.release_job(job_id=envelope.task_id, worker_id=self._config.consumer_name)
 
     async def nack(
         self,

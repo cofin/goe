@@ -243,3 +243,29 @@ def test_listener_settings_confirmation_secret_and_symlinked_venv_path(
 
     env_with_path = cfg.to_server_env({"PATH": "/usr/bin"})
     assert env_with_path["PATH"].startswith(f"{venv_dir}:")
+
+
+@pytest.mark.parametrize(
+    ("drain_env", "shutdown_env", "expected_shutdown"),
+    [
+        ("15", None, 30),
+        ("45", None, 50),
+        ("45", "20", 45),
+        ("45", "90", 90),
+    ],
+)
+def test_listener_settings_shutdown_timeout_floor_matches_vertebra(
+    monkeypatch: pytest.MonkeyPatch,
+    drain_env: str,
+    shutdown_env: str | None,
+    expected_shutdown: int,
+) -> None:
+    """Verify shutdown_timeout_seconds defaults to max(30, drain + 5) and clamps explicit values >= drain."""
+    monkeypatch.setenv("OFFLOAD_LISTENER_DRAIN_TIMEOUT", drain_env)
+    if shutdown_env is None:
+        monkeypatch.delenv("VERTEBRA_SHUTDOWN_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("VERTEBRA_SHUTDOWN_TIMEOUT", shutdown_env)
+    cfg = ListenerSettings(global_config=None)
+    assert cfg.drain_timeout_seconds == int(drain_env)
+    assert cfg.shutdown_timeout_seconds == expected_shutdown

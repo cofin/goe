@@ -6,14 +6,13 @@
 from __future__ import annotations
 
 import threading
-import time
-from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, MutableMapping, Sequence
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry import context, trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
-from vertebra.telemetry import TelemetryConfig, TelemetryPlugin, TraceContext
+from vertebra.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 
 from goe.observability.context import extract_carrier
 from goe.observability.runtime import ObservabilityRuntime, get_observability_runtime, get_tracer
@@ -40,16 +39,14 @@ _ACTIVE_MCP_SPANS_LOCK = threading.Lock()
 
 
 class ListenerTelemetryPlugin(TelemetryPlugin):
-    """Vertebra TelemetryPlugin bridged to ObservabilityRuntime tracer and meter providers."""
+    """Native Vertebra TelemetryPlugin with emit_otel bridged to ObservabilityRuntime and path exclusions."""
 
     __slots__ = (
         "_active",
         "_exclude_paths",
-        "_http_duration_histogram",
         "_meter_provider",
-        "_open_otel_lock",
-        "_open_otel_spans",
-        "_otel_tracer",
+        "_otel_tokens",
+        "_otel_tokens_lock",
         "_tracer_provider",
     )
 
@@ -59,22 +56,23 @@ class ListenerTelemetryPlugin(TelemetryPlugin):
         *,
         exclude_paths: Sequence[str] = LISTENER_EXCLUDED_PATHS,
         config: TelemetryConfig | None = None,
+        on_open_span_evicted: Callable[[int, OpenSpanInfo], None] | None = None,
     ) -> None:
-        """Initialize native TelemetryPlugin and bind GOE OpenTelemetry tracer, meter, and path exclusions."""
-        resolved_config = config or TelemetryConfig(service_name=active.settings.service_name)
-        super().__init__(resolved_config)
+        """Initialize native TelemetryPlugin with emit_otel bound to GOE providers and path exclusions."""
+        resolved_config = config or TelemetryConfig(service_name=active.settings.service_name, emit_otel=True)
+        super().__init__(
+            resolved_config,
+            on_open_span_evicted=on_open_span_evicted,
+            emit_otel=True,
+            tracer_provider=active.tracer_provider,
+            meter_provider=active.meter_provider,
+        )
         self._active = active
         self._tracer_provider = active.tracer_provider
         self._meter_provider = active.meter_provider
         self._exclude_paths = tuple(exclude_paths)
-        self._otel_tracer = active.get_tracer("goe.listener")
-        self._http_duration_histogram = active.get_meter("goe.listener").create_histogram(
-            "http.server.request.duration",
-            unit="s",
-            description="Inbound GOE Listener HTTP request duration in seconds",
-        )
-        self._open_otel_spans: OrderedDict[int, tuple[int, Any, Any, int]] = OrderedDict()
-        self._open_otel_lock = threading.Lock()
+        self._otel_tokens: dict[int, tuple[int, Any]] = {}
+        self._otel_tokens_lock = threading.Lock()
 
     @property
     def tracer_provider(self) -> TracerProvider:
@@ -96,168 +94,61 @@ class ListenerTelemetryPlugin(TelemetryPlugin):
         return _is_excluded_path(path, self._exclude_paths)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register native Vertebra telemetry hooks alongside OpenTelemetry SERVER span lifecycle hooks."""
+        """Register native Vertebra telemetry hooks and expose active ObservabilityRuntime on app state."""
         updated = super().on_app_init(app_config)
         updated.state["observability_runtime"] = self._active
-        if self._config.record_http_spans or self._config.propagate_trace_headers:
-            updated.after_exception.append(self._record_request_exception)
         return updated
 
+    def on_open_span_evicted(self, key: int, span: OpenSpanInfo) -> None:
+        """Detach any attached OpenTelemetry context token for an evicted open span before forwarding."""
+        self._pop_and_detach_token(key, span.request_id)
+        super().on_open_span_evicted(key, span)
+
     def _open_request_span(self, request: Request) -> bool:
-        """Start aligned native and OpenTelemetry SERVER spans for non-excluded HTTP requests."""
+        """Open aligned native and OpenTelemetry SERVER spans and attach request trace/baggage context."""
         if self.is_excluded_path(request.path):
             return True
 
-        key = id(request)
-        capacity = max(1, self._config.open_span_capacity)
-        evicted: tuple[int, Any, Any, int] | None = None
-        replaced: tuple[int, Any, Any, int] | None = None
-        with self._open_otel_lock:
-            replaced = self._open_otel_spans.pop(key, None)
-            if len(self._open_otel_spans) >= capacity:
-                _, evicted = self._open_otel_spans.popitem(last=False)
-
-        for stale in (replaced, evicted):
-            if stale is not None:
-                try:
-                    context.detach(stale[2])
-                except ValueError:
-                    pass
-                stale[1].end()
-
-        headers = request.headers_dict()
-        parent_ctx = extract_carrier(headers)
-        span_name = self._route_labels.label_for(request) or f"{request.method} {request.path}"
-        otel_span = self._otel_tracer.start_span(
-            span_name,
-            context=parent_ctx,
-            kind=SpanKind.SERVER,
-            attributes={
-                "http.request.method": request.method,
-                "url.path": request.path,
-            },
-        )
-        token = context.attach(trace.set_span_in_context(otel_span, parent_ctx))
-
         super()._open_request_span(request)
-        self._sync_native_span_context(request, otel_span)
-
-        with self._open_otel_lock:
-            self._open_otel_spans[key] = (request.request_id, otel_span, token, time.monotonic_ns())
-        return True
-
-    def _sync_native_span_context(self, request: Request, otel_span: Any) -> None:
-        """Align native Vertebra TraceContext with the active OpenTelemetry SERVER span identity."""
-        span_ctx = otel_span.get_span_context()
-        if not getattr(span_ctx, "is_valid", False):
-            return
-        aligned = TraceContext(
-            trace_id=format(span_ctx.trace_id, "032x"),
-            span_id=format(span_ctx.span_id, "016x"),
-            trace_flags=int(span_ctx.trace_flags),
-        )
         key = id(request)
         with self._open_spans_lock:
-            existing = self._open_spans.get(key)
-            if existing is not None and existing[0] == request.request_id:
-                self._open_spans[key] = (existing[0], aligned, existing[2], existing[3])
+            entry = self._open_spans.get(key)
+        if entry is not None and entry.request_id == request.request_id and entry.sdk_span is not None:
+            parent_ctx = extract_carrier(request.headers_dict())
+            token = context.attach(trace.set_span_in_context(entry.sdk_span, parent_ctx))
+            with self._otel_tokens_lock:
+                stale = self._otel_tokens.pop(key, None)
+                self._otel_tokens[key] = (request.request_id, token)
+            if stale is not None:
+                _detach_token_safely(stale[1])
+        return True
 
-    def _record_request_exception(self, exc: Exception, request: Any) -> None:
-        """Record an unhandled exception on the open OpenTelemetry SERVER span before response emission."""
+    def _make_before_send_hook(self) -> Callable[[Any, Any], None]:
+        """Wrap native TelemetryPlugin before_send hook with path exclusions and OTel token detach."""
+        base_hook = super()._make_before_send_hook()
+        return _ListenerRequestSpanHook(
+            base_hook=base_hook,
+            is_excluded=self.is_excluded_path,
+            detach_request=self._detach_for_request,
+        )
+
+    def _detach_for_request(self, request: Any) -> None:
+        """Detach the OpenTelemetry context token associated with request when present."""
         if request is None:
             return
         req_id = int(getattr(request, "request_id", 0) or 0)
-        with self._open_otel_lock:
-            entry = self._open_otel_spans.get(id(request))
-        if entry is None or entry[0] != req_id:
-            return
-        otel_span = entry[1]
-        otel_span.record_exception(exc)
-        status_code = int(getattr(exc, "status_code", 500) or 500)
-        if status_code >= 500:
-            otel_span.set_status(Status(StatusCode.ERROR, str(exc)))
+        self._pop_and_detach_token(id(request), req_id)
 
-    def _make_before_send_hook(self) -> Callable[[Any, Any], None]:
-        """Build a before_send hook that skips excluded paths and closes both native and OTel SERVER spans."""
-        base_hook = super()._make_before_send_hook()
-        open_otel_spans = self._open_otel_spans
-        open_otel_lock = self._open_otel_lock
-        record_spans = self._config.record_http_spans
-        propagate_headers = self._config.propagate_trace_headers
-        duration_histogram = self._http_duration_histogram
-        tracer = self._otel_tracer
-        is_excluded = self.is_excluded_path
-        label_for = self._route_labels.label_for
-        append_trace_header = self._append_trace_header
-
-        def close_request_span(response: Any, request: Any) -> None:
-            """Finalize native and OpenTelemetry HTTP SERVER spans unless request path is excluded."""
-            path = str(getattr(request, "path", "") or "") if request is not None else ""
-            if request is not None and is_excluded(path):
-                return
-
-            if request is None:
-                base_hook(response, request)
-                return
-
-            req_id = int(getattr(request, "request_id", 0) or 0)
-            with open_otel_lock:
-                entry = open_otel_spans.pop(id(request), None)
-            if entry is not None and entry[0] != req_id:
-                entry = None
-
-            if entry is not None and propagate_headers:
-                span_ctx = entry[1].get_span_context()
-                if getattr(span_ctx, "is_valid", False):
-                    traceparent = TraceContext(
-                        trace_id=format(span_ctx.trace_id, "032x"),
-                        span_id=format(span_ctx.span_id, "016x"),
-                        trace_flags=int(span_ctx.trace_flags),
-                    ).format()
-                    set_if_absent = getattr(response, "set_header_if_absent", None)
-                    if callable(set_if_absent):
-                        set_if_absent("traceparent", traceparent)
-                    else:
-                        append_trace_header(response, traceparent)
-
-            base_hook(response, request)
-
-            status_code = int(getattr(response, "status", 200) or 200)
-            method = str(getattr(request, "method", "") or "")
-
-            if entry is not None:
-                _entry_req_id, otel_span, token, start_ns = entry
-                duration_s = max(0.0, (time.monotonic_ns() - start_ns) / 1_000_000_000.0)
-                otel_span.set_attribute("http.response.status_code", status_code)
-                if status_code >= 500:
-                    otel_span.set_status(Status(StatusCode.ERROR))
-                duration_histogram.record(
-                    duration_s,
-                    attributes={"http.request.method": method, "http.response.status_code": status_code},
-                )
-                try:
-                    context.detach(token)
-                except ValueError:
-                    pass
-                otel_span.end()
-                return
-
-            if record_spans:
-                fallback_name = label_for(request) or f"{method} {path}".strip() or "HTTP"
-                fallback_span = tracer.start_span(
-                    fallback_name,
-                    kind=SpanKind.SERVER,
-                    attributes={
-                        "http.request.method": method,
-                        "url.path": path,
-                        "http.response.status_code": status_code,
-                    },
-                )
-                if status_code >= 500:
-                    fallback_span.set_status(Status(StatusCode.ERROR))
-                fallback_span.end()
-
-        return close_request_span
+    def _pop_and_detach_token(self, key: int, request_id: int) -> None:
+        """Pop and detach the context token stored for (key, request_id) if it matches."""
+        token: Any | None = None
+        with self._otel_tokens_lock:
+            existing = self._otel_tokens.get(key)
+            if existing is not None and existing[0] == request_id:
+                self._otel_tokens.pop(key, None)
+                token = existing[1]
+        if token is not None:
+            _detach_token_safely(token)
 
 
 def build_listener_otel_plugin(active: ObservabilityRuntime) -> ListenerTelemetryPlugin | None:
@@ -269,6 +160,7 @@ def build_listener_otel_plugin(active: ObservabilityRuntime) -> ListenerTelemetr
 
 def before_mcp_tool_call(tool_name: str, arguments: dict[str, Any], request: Any, /) -> None:
     """Start ``goe.mcp.tool.<tool_name>`` as the current span and attach it to request state."""
+    del arguments
     if request is None or not get_observability_runtime().enabled:
         return
     span = get_tracer().start_span(
@@ -291,6 +183,7 @@ def after_mcp_tool_call(
     duration: float,
 ) -> None:
     """End the tool span started by ``before_mcp_tool_call``, recording failure and dispatch duration."""
+    del tool_name, arguments, result
     if request is None:
         return
     span, token = _pop_mcp_span(request)
@@ -303,11 +196,51 @@ def after_mcp_tool_call(
     else:
         span.set_status(Status(StatusCode.OK))
     if token is not None:
-        try:
-            context.detach(token)
-        except ValueError:
-            pass
+        _detach_token_safely(token)
     span.end()
+
+
+class _ListenerRequestSpanHook:
+    """Callable before_send hook skipping excluded paths and detaching OTel context on buffered or streaming finish."""
+
+    __slots__ = ("_base_hook", "_detach_request", "_is_excluded")
+
+    def __init__(
+        self,
+        *,
+        base_hook: Any,
+        is_excluded: Callable[[str], bool],
+        detach_request: Callable[[Any], None],
+    ) -> None:
+        self._base_hook = base_hook
+        self._is_excluded = is_excluded
+        self._detach_request = detach_request
+
+    def __call__(self, response: Any, request: Any) -> None:
+        """Finalize native and OpenTelemetry SERVER spans for buffered responses unless excluded."""
+        if request is not None and self._is_excluded(str(getattr(request, "path", "") or "")):
+            return
+        try:
+            self._base_hook(response, request)
+        finally:
+            self._detach_request(request)
+
+    def on_direct_submit(self, request: Any, status_code: int) -> None:
+        """Finalize native and OpenTelemetry SERVER spans for direct-submit streaming responses unless excluded."""
+        if request is not None and self._is_excluded(str(getattr(request, "path", "") or "")):
+            return
+        try:
+            direct_fn = getattr(self._base_hook, "on_direct_submit", None)
+            if callable(direct_fn):
+                direct_fn(request, status_code)
+        finally:
+            self._detach_request(request)
+
+
+def _detach_token_safely(token: Any) -> None:
+    """Detach an OpenTelemetry context token, suppressing cross-context ValueError."""
+    with suppress(ValueError):
+        context.detach(token)
 
 
 def _is_excluded_path(path: str, exclude_paths: tuple[str, ...]) -> bool:
@@ -327,6 +260,10 @@ def _is_excluded_path(path: str, exclude_paths: tuple[str, ...]) -> bool:
 def _store_mcp_span(request: Any, span: Any, token: Any) -> None:
     """Attach the active MCP tool span and context token to request.state or fallback request table."""
     state = getattr(request, "state", None)
+    if isinstance(state, MutableMapping):
+        state[_MCP_SPAN_ATTR] = span
+        state[_MCP_TOKEN_ATTR] = token
+        return
     if state is not None:
         try:
             setattr(state, _MCP_SPAN_ATTR, span)
@@ -341,7 +278,12 @@ def _store_mcp_span(request: Any, span: Any, token: Any) -> None:
 def _pop_mcp_span(request: Any) -> tuple[Any | None, Any | None]:
     """Retrieve and clear the active MCP tool span and context token from request state."""
     state = getattr(request, "state", None)
-    if state is not None:
+    if isinstance(state, MutableMapping):
+        span = state.pop(_MCP_SPAN_ATTR, None)
+        token = state.pop(_MCP_TOKEN_ATTR, None)
+        if span is not None:
+            return span, token
+    elif state is not None:
         span = getattr(state, _MCP_SPAN_ATTR, None)
         if span is not None:
             token = getattr(state, _MCP_TOKEN_ATTR, None)

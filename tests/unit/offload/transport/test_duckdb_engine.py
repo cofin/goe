@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from vertebra._duckdb import DatabaseError as NativeDuckDBDatabaseError
 from vertebra._duckdb import SyncDuckDBClient, SyncDuckDBCursor
 from vertebra.db import OperationalError
 from vertebra.db.adapters.duckdb import DuckDBSecretConfig
@@ -35,6 +36,7 @@ from goe.offload.transport.duckdb import (
     verify_batch_scn_invariant,
     verify_duckdb_version,
 )
+from goe.offload.transport.duckdb.engine import DuckDBClientError
 
 
 class _FakeGcpTokenCache:
@@ -219,6 +221,8 @@ def test_duckdb_engine_creates_and_rotates_gcs_s3_and_azure_temporary_secrets(
 
     secret_cfg = engine.configure_cloud_secret(spec, client=mock_client)
     assert isinstance(secret_cfg, DuckDBSecretConfig)
+    assert DuckDBClientError is NativeDuckDBDatabaseError
+    assert secret_cfg.to_create_secret_sql().startswith("CREATE OR REPLACE TEMPORARY SECRET ")
     mock_client.execute.assert_called_once_with(expected_sql)
 
 
@@ -259,16 +263,27 @@ def test_duckdb_engine_auto_refreshes_gcs_secret_with_bearer_secret_provider(tmp
         mock_engine.configure_cloud_secret(CloudStorageSecretSpec(scheme="gs"), client=mock_client)
 
 
-@pytest.mark.parametrize("status_code", [401, 403])
+@pytest.mark.parametrize(
+    ("case_id", "error_message"),
+    [
+        ("paren_401", "HTTP Error: Unable to connect to GCS (HTTP 401)"),
+        ("paren_403", "HTTP Error: Unable to connect to GCS (HTTP 403)"),
+        ("unparen_401", "HTTP Error: HTTP 401 Unauthorized while reading gs://bucket/part-0.parquet"),
+        ("http2_403", "IO Error: HTTP/2 403 Forbidden from storage.googleapis.com"),
+        ("status_code_401", "IO Error: remote server returned status code: 401"),
+        ("bare_403_forbidden", "IO Error: request failed with 403 Forbidden"),
+    ],
+)
 def test_duckdb_engine_invalidates_credentials_on_http_401_403_and_rotates(
     tmp_path: Path,
-    status_code: int,
+    case_id: str,
+    error_message: str,
 ) -> None:
-    """HTTP 401/403 DuckDBClientError inside cursor() invalidates the tracked credential generation and rotates."""
+    """HTTP 401/403 DuckDBClientError messages inside cursor() invalidate the tracked generation and rotate."""
     fake_cache = _FakeGcpTokenCache("tok-initial")
     provider = SyncGcsBearerSecretProvider(fake_cache)  # type: ignore[arg-type]
     spec = CloudStorageSecretSpec(scheme="gs", secret_provider=provider)
-    engine = DuckDBEngine(DuckDBSessionConfig(execution_key=f"gcs_rej_{status_code}", temp_directory=str(tmp_path)))
+    engine = DuckDBEngine(DuckDBSessionConfig(execution_key=f"gcs_rej_{case_id}", temp_directory=str(tmp_path)))
     engine.open(cloud_secret=spec)
     try:
         assert fake_cache.get_token_calls == 1
@@ -277,9 +292,9 @@ def test_duckdb_engine_invalidates_credentials_on_http_401_403_and_rotates(
                 raise OperationalError("HTTP Error: Server failed (HTTP 500)")
         assert fake_cache.needs_refresh() is False
 
-        with pytest.raises(OperationalError, match=f"HTTP {status_code}"):
+        with pytest.raises(OperationalError):
             with engine.cursor():
-                raise OperationalError(f"HTTP Error: Unable to connect to GCS (HTTP {status_code})")
+                raise OperationalError(error_message)
         assert fake_cache.needs_refresh() is True
 
         with engine.cursor() as cur:

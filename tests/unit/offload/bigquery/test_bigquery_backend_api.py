@@ -5,15 +5,19 @@
 
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
 from google.cloud import bigquery
-from vertebra._vertebra import ArrowCursor as _RustArrowCursor
+from vertebra._bigquery import SyncBigQueryClient
+from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import BigQueryError
+from vertebra.storage import SyncGcpTokenCache
 
+from goe.config.gcp_credentials import clear_gcp_credentials_cache
 from goe.offload.backend_api import BackendApiException
 from goe.offload.backend_cache import BackendTableSnapshot
 from goe.offload.backend_capabilities import BackendCapabilities
@@ -27,6 +31,7 @@ from goe.offload.bigquery.ingest_strategy import (
 from goe.offload.offload_constants import DBTYPE_BIGQUERY, FILE_STORAGE_FORMAT_PARQUET
 from goe.offload.offload_messages import OffloadMessages
 from goe.offload.schema.column_spec import BIGQUERY_TYPE_INT64, BIGQUERY_TYPE_NUMERIC, ColumnDialect, ColumnSpec
+from goe.serializers import encode_json
 from tests.unit.test_functions import FAKE_ORACLE_BQ_ENV, build_mock_options
 
 
@@ -172,11 +177,19 @@ def test_bigquery_api_lazily_wires_sync_bigquery_client_for_arrow_ingest_and_clo
         payload_bytes=64,
         write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
     )
+    fake_token_cache = SyncGcpTokenCache(
+        {"allow_ambient_adc": "true", "project_id": "bq-project"},
+        ["https://www.googleapis.com/auth/cloud-platform"],
+    )
     with (
         patch(
             "goe.offload.bigquery.bigquery_backend_api.build_gcp_auth_options",
             return_value={"allow_ambient_adc": "true", "quota_project_id": "quota-proj"},
         ) as auth_opts_mock,
+        patch(
+            "goe.offload.bigquery.bigquery_backend_api.build_gcp_token_cache",
+            return_value=fake_token_cache,
+        ) as token_cache_mock,
         patch(
             "goe.offload.bigquery.bigquery_backend_api.SyncBigQueryClient",
             return_value=storage_client,
@@ -188,12 +201,14 @@ def test_bigquery_api_lazily_wires_sync_bigquery_client_for_arrow_ingest_and_clo
     assert first.output_rows == 2
     assert second.output_rows == 2
     auth_opts_mock.assert_called_once_with(options)
+    token_cache_mock.assert_called_once_with(options)
     sync_client_cls.assert_called_once()
     assert sync_client_cls.call_args.kwargs["project_id"] == "bq-project"
     assert sync_client_cls.call_args.kwargs["auth_options"] == {
         "allow_ambient_adc": "true",
         "quota_project_id": "quota-proj",
     }
+    assert sync_client_cls.call_args.kwargs["token_cache"] is fake_token_cache
     assert storage_client.append_arrow.call_count == 2
 
     api.close()
@@ -201,6 +216,34 @@ def test_bigquery_api_lazily_wires_sync_bigquery_client_for_arrow_ingest_and_clo
     rest_client.close.assert_called_once_with()
     assert api._storage_client is None
     assert api._client is None
+
+
+def test_bigquery_api_constructs_real_sync_bigquery_client_with_shared_token_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """_get_storage_client builds a real native SyncBigQueryClient accepting a shared SyncGcpTokenCache."""
+    adc_path = tmp_path / "adc.json"
+    adc_path.write_text(
+        encode_json({"type": "authorized_user", "client_id": "cid", "client_secret": "csec", "refresh_token": "rtok"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path))
+    monkeypatch.delenv("GOOGLE_IMPERSONATE_SERVICE_ACCOUNT", raising=False)
+    clear_gcp_credentials_cache()
+    options = build_mock_options(FAKE_ORACLE_BQ_ENV)
+    rest_client = MagicMock(project="bq-project")
+    try:
+        with patch.object(BackendBigQueryApi, "_get_bq_client", return_value=rest_client):
+            api = BackendBigQueryApi(options, DBTYPE_BIGQUERY, OffloadMessages(), dry_run=False, do_not_connect=False)
+        try:
+            client = api._get_storage_client()
+            assert isinstance(client, SyncBigQueryClient)
+            assert client is api._get_storage_client()
+        finally:
+            api.close()
+    finally:
+        clear_gcp_credentials_cache()
 
 
 @pytest.mark.parametrize("strategy_cls", [DirectArrowUploadStrategy, StorageWriteStreamStrategy])
@@ -257,7 +300,7 @@ def test_bigquery_api_read_table_arrow_streams_vtbarrow_and_handles_errors() -> 
         writer.write_table(source_table)
     ipc_bytes = sink.getvalue().to_pybytes()
     shm_name = f"/vtb-bq-api-test-{os.getpid()}"
-    shm_cursor = _RustArrowCursor.write_ipc_to_shm(shm_name, ipc_bytes, 2)
+    shm_cursor = RustArrowCursor.write_ipc_to_shm(shm_name, ipc_bytes, 2)
 
     storage_client = MagicMock()
     storage_client.read_table_arrow.return_value = shm_cursor
@@ -279,6 +322,21 @@ def test_bigquery_api_read_table_arrow_streams_vtbarrow_and_handles_errors() -> 
         selected_fields=["ID", "AMOUNT"],
         row_restriction="ID > 10",
     )
+
+    closed_count = 0
+
+    class _ClosableStreamCursor:
+        def __arrow_c_stream__(self, requested_schema: object = None) -> object:
+            return source_table.__arrow_c_stream__(requested_schema)
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    storage_client.read_table_arrow.return_value = _ClosableStreamCursor()
+    custom_reader = api.read_table_arrow("PROD_DS", "ORDERS")
+    assert closed_count == 1
+    assert custom_reader.read_all().to_pydict() == {"ID": [11, 12], "AMOUNT": ["100.50", "250.75"]}
 
     storage_client.read_table_arrow.side_effect = BigQueryError("storage read permission denied")
     with pytest.raises(BackendApiException, match="storage read permission denied"):

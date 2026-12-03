@@ -12,8 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
-from vertebra.db.driver import AzureEntraTokenProvider
-from vertebra.extensions.sqlspec.adapters.mssql import MSSQLSyncConfig
+from vertebra.db.adapters.mssql import AzureEntraTokenProvider as DbMssqlAzureEntraTokenProvider
+from vertebra.extensions.sqlspec.adapters.mssql import AzureEntraTokenProvider, MSSQLSyncConfig
 
 from goe.offload.backend_api import BackendApiException
 from goe.offload.backend_capabilities import BackendCapabilities
@@ -107,6 +107,7 @@ def test_synapse_entra_service_principal_and_msi_fedauth_config() -> None:
     assert cfg_sp.driver_config.trust_server_certificate is False
     assert cfg_sp.driver_config.connect_timeout_ms == 30_000
     assert isinstance(cfg_sp.driver_config.token_provider, AzureEntraTokenProvider)
+    assert AzureEntraTokenProvider is DbMssqlAzureEntraTokenProvider
     assert cfg_sp.driver_config.token_provider.client_id == "app-client-id"
     assert cfg_sp.driver_config.token_provider.client_secret == "dec:app-client-secret"
     assert cfg_sp.driver_config.token_provider.tenant_id == "contoso.onmicrosoft.com"
@@ -163,16 +164,27 @@ def test_synapse_service_principal_rejects_missing_credentials_or_concrete_tenan
 
 
 def test_synapse_close_and_close_cursor_lifecycle() -> None:
-    """Verify BackendSynapseApi.close prefers close_pool and _close_cursor closes regardless of description."""
+    """Verify BackendSynapseApi.close closes decoupled create_connection clients and pool without double-closing."""
     api = _make_synapse_api(dry_run=False)
     fake_cfg = MagicMock()
+    fake_cfg.connection_instance = None
     fake_client = MagicMock()
     api._mssql_config = fake_cfg
     api._client = fake_client
 
     api.close()
+    fake_client.close.assert_called_once_with()
     fake_cfg.close_pool.assert_called_once_with()
-    fake_client.close.assert_not_called()
+    assert api._client is None
+
+    shared_client = MagicMock()
+    shared_cfg = MagicMock()
+    shared_cfg.connection_instance = shared_client
+    api._mssql_config = shared_cfg
+    api._client = shared_client
+    api.close()
+    shared_cfg.close_pool.assert_called_once_with()
+    shared_client.close.assert_not_called()
     assert api._client is None
 
     standalone_client = MagicMock()

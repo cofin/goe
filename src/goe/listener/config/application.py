@@ -114,7 +114,7 @@ class ListenerSettings(FrozenBaseStruct, frozen=True):
             msgspec.structs.force_setattr(
                 self,
                 "shutdown_timeout_seconds",
-                _parse_int_env("VERTEBRA_SHUTDOWN_TIMEOUT", drain_val + 5, minimum=1),
+                _parse_int_env("VERTEBRA_SHUTDOWN_TIMEOUT", max(30, drain_val + 5), minimum=drain_val),
             )
         elif raw_vtb_drain_ms.isdigit():
             drain_val = max(1, int(raw_vtb_drain_ms) // 1000)
@@ -122,13 +122,17 @@ class ListenerSettings(FrozenBaseStruct, frozen=True):
             msgspec.structs.force_setattr(
                 self,
                 "shutdown_timeout_seconds",
-                _parse_int_env("VERTEBRA_SHUTDOWN_TIMEOUT", drain_val + 5, minimum=1),
+                _parse_int_env("VERTEBRA_SHUTDOWN_TIMEOUT", max(30, drain_val + 5), minimum=drain_val),
             )
         else:
             msgspec.structs.force_setattr(
                 self,
                 "shutdown_timeout_seconds",
-                _parse_int_env("VERTEBRA_SHUTDOWN_TIMEOUT", self.shutdown_timeout_seconds, minimum=1),
+                _parse_int_env(
+                    "VERTEBRA_SHUTDOWN_TIMEOUT",
+                    max(self.drain_timeout_seconds, self.shutdown_timeout_seconds),
+                    minimum=self.drain_timeout_seconds,
+                ),
             )
 
         msgspec.structs.force_setattr(

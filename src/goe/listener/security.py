@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-import contextvars
 import hmac
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from typing import Any
 
 import anyio
@@ -44,11 +43,7 @@ __all__ = (
 API_KEY_HEADER = "x-goe-console-key"
 DEFAULT_RATE_LIMIT_REQUESTS = 600
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60
-_LISTENER_IDENTITY_ATTR = "_goe_listener_identity"
-_REQUEST_IDENTITY: contextvars.ContextVar[tuple[Any, CallerIdentity] | None] = contextvars.ContextVar(
-    "goe_listener_request_identity",
-    default=None,
-)
+_LISTENER_IDENTITY_KEY = "_goe_listener_identity"
 PUBLIC_EXCLUDE_PATHS: tuple[str, ...] = (
     "/api/system/status",
     "/api/system/status/",
@@ -226,26 +221,24 @@ def _principal_from_identity(identity: CallerIdentity | None) -> Principal | Non
 
 
 def _store_request_identity(request: Any, identity: CallerIdentity) -> None:
-    """Cache resolved CallerIdentity on request state or task-local context for single-pass request reuse."""
-    _REQUEST_IDENTITY.set((request, identity))
+    """Cache resolved CallerIdentity on native request.state for single-pass request reuse."""
     state = getattr(request, "state", None)
+    if isinstance(state, MutableMapping):
+        state[_LISTENER_IDENTITY_KEY] = identity
+        return
     if state is not None:
-        try:
-            setattr(state, _LISTENER_IDENTITY_ATTR, identity)
-        except AttributeError:
-            pass
+        setattr(state, _LISTENER_IDENTITY_KEY, identity)
 
 
 def _get_cached_request_identity(request: Any) -> CallerIdentity | None:
-    """Return a previously resolved CallerIdentity for the exact request object, or None on cache miss."""
+    """Return a previously resolved CallerIdentity cached on request.state, or None on miss."""
     state = getattr(request, "state", None)
+    if isinstance(state, Mapping):
+        cached = state.get(_LISTENER_IDENTITY_KEY)
+        return cached if isinstance(cached, CallerIdentity) else None
     if state is not None:
-        state_identity = getattr(state, _LISTENER_IDENTITY_ATTR, None)
-        if isinstance(state_identity, CallerIdentity):
-            return state_identity
-    cached = _REQUEST_IDENTITY.get()
-    if cached is not None and cached[0] is request:
-        return cached[1]
+        cached = getattr(state, _LISTENER_IDENTITY_KEY, None)
+        return cached if isinstance(cached, CallerIdentity) else None
     return None
 
 

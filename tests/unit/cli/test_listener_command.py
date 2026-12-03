@@ -130,8 +130,6 @@ def test_listener_start_execvpe_flags_and_server_env(
         "embedded",
         "--drain-timeout",
         "45000",
-        "--shutdown-timeout",
-        "50000",
         expected_vtb_flag,
         "--tls-cert",
         "/etc/goe/cert.pem",
@@ -150,6 +148,35 @@ def test_listener_start_execvpe_flags_and_server_env(
     assert env["VERTEBRA_WITH_WORKERS"] == expected_env_flag
     assert env["OFFLOAD_LISTENER_CACHE_URL"] == settings.cache_url
     assert env["OFFLOAD_LISTENER_MCP_TASK_CACHE_URL"] == settings.mcp_task_cache_url
+
+
+@pytest.mark.parametrize(
+    ("env_shutdown", "drain", "expected_ms", "expected_env"),
+    [
+        ("75", "45", "75000", "75"),
+        ("20", "45", "45000", "45"),
+    ],
+)
+@patch("goe.cli.commands.listener.os.execvpe")
+@patch("goe.cli.commands.listener.verify_listener_runtime")
+def test_listener_start_explicit_shutdown_timeout_env(
+    mock_verify: MagicMock,
+    mock_execvpe: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    env_shutdown: str,
+    drain: str,
+    expected_ms: str,
+    expected_env: str,
+) -> None:
+    """Verify explicit VERTEBRA_SHUTDOWN_TIMEOUT forwards a valid --shutdown-timeout flag >= drain timeout."""
+    monkeypatch.setenv("VERTEBRA_SHUTDOWN_TIMEOUT", env_shutdown)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["listener", "start", "--drain-timeout", drain])
+    assert result.exit_code == 0, result.output
+    mock_verify.assert_called_once_with(require_passed=True)
+    _exe, cmd, env = mock_execvpe.call_args.args
+    assert cmd[cmd.index("--shutdown-timeout") + 1] == expected_ms
+    assert env["VERTEBRA_SHUTDOWN_TIMEOUT"] == expected_env
 
 
 @patch("goe.cli.commands.listener.os.execvpe")

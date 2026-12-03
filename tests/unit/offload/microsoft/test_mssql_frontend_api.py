@@ -12,7 +12,8 @@ from unittest.mock import MagicMock, patch
 import pyarrow as pa
 import pytest
 from sqlspec.loader import SQLFileLoader
-from vertebra.extensions.sqlspec.adapters.mssql import MSSQLSyncConfig
+from vertebra.extensions.sqlspec.adapters.mssql import MSSQLPoolParams, MSSQLSyncConfig
+from vertebra.typing import ImproperConfigurationError
 
 from goe.offload.frontend_api import FRONTEND_TRACE_MODULE, QueryParameter
 from goe.offload.frontend_cache import FrontendCatalogCache
@@ -94,6 +95,30 @@ def test_build_mssql_config_returns_vertebra_mssql_sync_config() -> None:
     assert cfg.driver_config.port == 1433
     assert cfg.driver_config.trust_server_certificate is True
     assert cfg.driver_config.application_name == FRONTEND_TRACE_MODULE
+
+    standalone_1 = cfg.create_connection()
+    standalone_2 = cfg.create_connection()
+    try:
+        assert standalone_1 is not standalone_2
+        assert cfg.connection_instance is None
+    finally:
+        standalone_1.close()
+        standalone_2.close()
+
+
+@pytest.mark.parametrize(("encrypt_flag", "expected_mode"), [(True, "required"), (False, "off")])
+def test_mssql_sync_config_strict_validation_and_boolean_encrypt_coercion(
+    encrypt_flag: bool,
+    expected_mode: str,
+) -> None:
+    """Verify vertebra 0.9.0 MSSQLSyncConfig coerces boolean encrypt and rejects unknown parameters."""
+    cfg = MSSQLSyncConfig(
+        connection_config=MSSQLPoolParams(host="sqlhost", encrypt=encrypt_flag),
+        share_pool=False,
+    )
+    assert cfg.driver_config.encryption == expected_mode
+    with pytest.raises(ImproperConfigurationError, match="Unsupported MSSQL"):
+        MSSQLSyncConfig(connection_config={"host": "sqlhost", "unsupported_param": True}, share_pool=False)
 
 
 def test_setup_mssql_session_passes_application_name_and_creates_connection() -> None:

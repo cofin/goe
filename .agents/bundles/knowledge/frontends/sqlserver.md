@@ -47,7 +47,7 @@ sources:
 
 ## Connection & Session Initialization
 
-- **Driver & Extras**: Pure-Rust TDS 7.4 via `vertebra._mssql` and `vertebra.extensions.sqlspec.adapters.mssql` (`MSSQLSyncConfig`, `MSSQLPoolParams`), declared in `pyproject.toml` under the `sql_server`, `mssql`, and `synapse` optional extras (`vertebra-core[mssql]>=0.8.0`) with zero external ODBC driver manager dependency.
+- **Driver & Extras**: Pure-Rust TDS 7.4 via `vertebra._mssql` and `vertebra.extensions.sqlspec.adapters.mssql` (`MSSQLSyncConfig`, `MSSQLPoolParams`), declared in `pyproject.toml` under the `sql_server`, `mssql`, and `synapse` optional extras (`vertebra-core[mssql]>=0.9.0`) with zero external ODBC driver manager dependency.
 - **DSN Parsing & Pool Configuration**: `extract_connection_details_from_dsn()` parses GOE's `<server>:<port>;database=<database>` `rdbms_dsn` into `(server, port, database)`. `build_mssql_config()` verifies `vertebra._mssql` and `vertebra.extensions.sqlspec.adapters.mssql` via `ensure_module(..., extra="sql_server")` and constructs `MSSQLSyncConfig(connection_config=MSSQLPoolParams(host=server, port=int(port), database=database, user=username, password=password, trust_server_certificate=True, application_name=appname), observability_config=build_db_observability_config())`.
 - **Named Catalog SQL (`src/goe/offload/microsoft/sql/mssql_catalog.sql`)**:
   - `format_query_parameter()` emits `qmark` (`?`) positional placeholders rewritten to `@P1..@Pn` by Vertebra TDS.

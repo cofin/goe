@@ -47,7 +47,6 @@ from vertebra.agent.mcp.mrtr import CONTINUATION_CONTEXT_KEY
 from vertebra.agent.mcp.routes import MCPHttpHandler
 from vertebra.agent.mcp.task_binding import TasksBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
-from vertebra.cache import AsyncCacheStore
 from vertebra.framework.di import inspect_callable_bindings
 
 from goe.listener.config import ListenerSettings
@@ -62,6 +61,7 @@ from goe.util import goe_version
 
 if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
+    from vertebra.cache import AsyncCacheStore
 
 __all__ = (
     "CONFIRMATION_HEADER",
@@ -84,8 +84,6 @@ _EPHEMERAL_CONFIRMATION_SECRET = secrets.token_hex(32)
 SKILLS_DIR = Path(str(importlib.resources.files("goe.listener").joinpath("skills")))
 _DEFAULT_MCP_TASK_CACHE_URL = "shm://goe-mcp-tasks"
 _MCP_TASK_KEY_PREFIX = "goe:mcp:task:"
-_SHM_CHUNK_HEADER_PREFIX = b"\x00GOEMCPCHUNK:"
-_SHM_CHUNK_BYTES = 768
 
 READ_ONLY_TOOL_ANNOTATIONS: dict[str, Any] = {
     "readOnlyHint": True,
@@ -486,7 +484,7 @@ def build_mcp_task_store(
     cache_url: str | None = None,
     queue_service: Any | None = None,
 ) -> CacheMCPTaskStore:
-    """Build CacheMCPTaskStore over AsyncCacheStore defaulting to shm://goe-mcp-tasks with memory:// fallback."""
+    """Build CacheMCPTaskStore over native AsyncCacheStore with prefix deduplication and memory:// fallback."""
     cfg = active_settings if active_settings is not None else default_settings
     ttl_ms = max(60_000, int(cfg.mcp_task_ttl_seconds) * 1000)
     task_config = MCPTaskConfig(
@@ -495,22 +493,44 @@ def build_mcp_task_store(
         max_ttl_ms=max(3_600_000, ttl_ms),
     )
 
-    owns_store = store is None
     if store is not None:
-        backing: Any = _ShmChunkingCacheAdapter(store) if store.scheme == "shm" else store
-    else:
-        resolved_url = _resolve_mcp_task_cache_url(cfg, cache_url)
-        opened = _open_mcp_task_cache(resolved_url)
-        backing = _ShmChunkingCacheAdapter(opened) if opened.scheme == "shm" else opened
+        return CacheMCPTaskStore(
+            store,
+            key_prefix=_MCP_TASK_KEY_PREFIX,
+            config=task_config,
+            queue_service=queue_service,
+        )
 
-    task_store = CacheMCPTaskStore(
-        backing,
+    resolved_url = _resolve_mcp_task_cache_url(cfg, cache_url)
+    if resolved_url.lower().startswith("shm://"):
+        if os.name != "posix":
+            logger.warning(
+                "POSIX shared memory is unavailable on %s; falling back to memory:// for MCP tasks",
+                os.name,
+            )
+            resolved_url = "memory://"
+        else:
+            try:
+                return CacheMCPTaskStore(
+                    cache_url=resolved_url,
+                    key_prefix=_MCP_TASK_KEY_PREFIX,
+                    config=task_config,
+                    queue_service=queue_service,
+                )
+            except (OSError, RuntimeError, ImportError) as exc:
+                logger.warning(
+                    "Failed to open shared-memory MCP task store %s (%s); falling back to memory://",
+                    resolved_url,
+                    exc,
+                )
+                resolved_url = "memory://"
+
+    return CacheMCPTaskStore(
+        cache_url=resolved_url,
         key_prefix=_MCP_TASK_KEY_PREFIX,
         config=task_config,
         queue_service=queue_service,
     )
-    task_store._owns_store = owns_store
-    return task_store
 
 
 def build_mcp_config(
@@ -638,107 +658,6 @@ class _GOEMCPHttpHandler(MCPHttpHandler):
         return ctx
 
 
-class _ShmChunkingCacheAdapter:
-    """AsyncCacheStore wrapper transparently chunking values over 768 bytes on POSIX shm:// stores."""
-
-    def __init__(self, store: AsyncCacheStore) -> None:
-        self._store = store
-
-    @property
-    def scheme(self) -> str:
-        """Return the underlying AsyncCacheStore backend scheme."""
-        return self._store.scheme
-
-    async def get(self, key: str) -> bytes | None:
-        """Read bytes for key, reassembling SHM chunks when a chunk manifest header is stored."""
-        raw = await self._store.get(key)
-        if raw is None or not raw.startswith(_SHM_CHUNK_HEADER_PREFIX):
-            return raw
-        return await self._reassemble(key, raw)
-
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
-        """Read multiple keys, reassembling any SHM-chunked entries transparently."""
-        raw_map = await self._store.get_many(keys)
-        resolved: dict[str, bytes] = {}
-        for key, raw in raw_map.items():
-            if raw.startswith(_SHM_CHUNK_HEADER_PREFIX):
-                assembled = await self._reassemble(key, raw)
-                if assembled is not None:
-                    resolved[key] = assembled
-            else:
-                resolved[key] = raw
-        return resolved
-
-    async def set(self, key: str, value: bytes, ttl: float | None = None) -> None:
-        """Write bytes for key, splitting payloads exceeding _SHM_CHUNK_BYTES and cleaning stale chunks."""
-        if len(value) > _SHM_CHUNK_BYTES:
-            prev_raw = await self._store.get(key)
-            prev_count = (
-                _parse_shm_chunk_count(prev_raw)
-                if prev_raw is not None and prev_raw.startswith(_SHM_CHUNK_HEADER_PREFIX)
-                else 0
-            )
-            chunks = [value[idx : idx + _SHM_CHUNK_BYTES] for idx in range(0, len(value), _SHM_CHUNK_BYTES)]
-            for idx, chunk in enumerate(chunks):
-                await self._store.set(f"{key}#c:{idx}", chunk, ttl=ttl)
-            header = _SHM_CHUNK_HEADER_PREFIX + f"{len(chunks)}:{len(value)}".encode("ascii")
-            await self._store.set(key, header, ttl=ttl)
-            for stale_idx in range(len(chunks), prev_count):
-                await self._store.delete(f"{key}#c:{stale_idx}")
-            return
-        await self._store.set(key, value, ttl=ttl)
-        await self._store.delete_prefix(f"{key}#c:")
-
-    async def add(self, key: str, value: bytes, ttl: float | None = None) -> bool:
-        """Atomically insert key if absent on the backing store."""
-        return bool(await self._store.add(key, value, ttl=ttl))
-
-    async def incr(self, key: str, delta: int = 1) -> int:
-        """Atomically increment an integer counter key on the backing store."""
-        return int(await self._store.incr(key, delta))
-
-    async def touch(self, key: str, ttl: float | None = None) -> bool:
-        """Refresh the TTL of an existing key on the backing store."""
-        return bool(await self._store.touch(key, ttl=ttl))
-
-    async def delete(self, key: str) -> bool:
-        """Remove key and any associated chunk entries from the backing store."""
-        deleted = bool(await self._store.delete(key))
-        await self._store.delete_prefix(f"{key}#c:")
-        return deleted
-
-    async def delete_prefix(self, prefix: str) -> int:
-        """Delete all keys matching prefix from the backing store."""
-        return int(await self._store.delete_prefix(prefix))
-
-    async def aclose(self) -> None:
-        """Close the wrapped AsyncCacheStore."""
-        await self._store.aclose()
-
-    def __getattr__(self, name: str) -> Any:
-        """Delegate unadapted AsyncCacheStore attributes to the wrapped store."""
-        return getattr(self._store, name)
-
-    async def _reassemble(self, key: str, header: bytes) -> bytes | None:
-        """Fetch and concatenate all SHM chunks referenced by header."""
-        body = header[len(_SHM_CHUNK_HEADER_PREFIX) :].decode("ascii", "replace")
-        count_str, _, _ = body.partition(":")
-        if not count_str.isdigit():
-            return None
-        chunk_count = int(count_str)
-        if chunk_count <= 0:
-            return None
-        chunk_keys = [f"{key}#c:{idx}" for idx in range(chunk_count)]
-        chunks_map = await self._store.get_many(chunk_keys)
-        parts: list[bytes] = []
-        for chunk_key in chunk_keys:
-            part = chunks_map.get(chunk_key)
-            if part is None:
-                return None
-            parts.append(part)
-        return b"".join(parts)
-
-
 def _resolve_mcp_task_cache_url(cfg: ListenerSettings, explicit_url: str | None) -> str:
     """Resolve the MCP task cache URL from explicit override, environment, or ListenerSettings."""
     cleaned_explicit = (explicit_url or "").strip()
@@ -749,20 +668,6 @@ def _resolve_mcp_task_cache_url(cfg: ListenerSettings, explicit_url: str | None)
         return env_url
     configured = (cfg.mcp_task_cache_url or "").strip()
     return configured or _DEFAULT_MCP_TASK_CACHE_URL
-
-
-def _open_mcp_task_cache(url: str) -> AsyncCacheStore:
-    """Open AsyncCacheStore for MCP tasks with POSIX shm:// to memory:// fallback without double prefixing."""
-    if url.lower().startswith("shm://"):
-        if os.name != "posix":
-            logger.warning("POSIX shared memory is unavailable on %s; falling back to memory:// for MCP tasks", os.name)
-            return AsyncCacheStore("memory://")
-        try:
-            return AsyncCacheStore(url)
-        except (OSError, RuntimeError, ImportError) as exc:
-            logger.warning("Failed to open shared-memory MCP task store %s (%s); falling back to memory://", url, exc)
-            return AsyncCacheStore("memory://")
-    return AsyncCacheStore(url)
 
 
 def _resolve_confirmation_secret(cfg: ListenerSettings, explicit_secret: str | None = None) -> str:
@@ -778,13 +683,6 @@ def _resolve_confirmation_secret(cfg: ListenerSettings, explicit_secret: str | N
             cfg.http_workers,
         )
     return _EPHEMERAL_CONFIRMATION_SECRET
-
-
-def _parse_shm_chunk_count(header: bytes) -> int:
-    """Parse chunk count from an SHM chunked-value manifest header."""
-    body = header[len(_SHM_CHUNK_HEADER_PREFIX) :].decode("ascii", "replace")
-    count_str, _, _ = body.partition(":")
-    return int(count_str) if count_str.isdigit() else 0
 
 
 def _build_mrtr_manager(cfg: ListenerSettings) -> MRTRManager:

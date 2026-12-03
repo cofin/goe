@@ -6,6 +6,7 @@
 import base64
 import gc
 import math
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from decimal import Decimal
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
+from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra.db.arrow import ArrowCursor
 
 from goe.offload.offload_messages import OffloadMessages
@@ -517,3 +519,51 @@ def test_arrow_extractor_query_arrow_closes_unconsumed_reader_on_gc() -> None:
     del reader
     gc.collect()
     assert close_calls == 1
+
+
+@pytest.mark.parametrize("mode", ["consume", "gc_unconsumed", "direct_drop", "unconsumed_capsule"])
+def test_native_rust_arrow_cursor_cleans_up_dev_shm(mode: str) -> None:
+    """Native vertebra._vertebra.ArrowCursor unlinks /dev/shm on close, reader GC, drop, and unconsumed capsule."""
+    raw_schema = pa.schema([("id", pa.int32()), ("name", pa.string())])
+    batch = pa.record_batch([pa.array([1, 2], type=pa.int32()), pa.array(["a", "b"])], schema=raw_schema)
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, raw_schema) as writer:
+        writer.write_batch(batch)
+    ipc_bytes = sink.getvalue().to_pybytes()
+
+    shm_name = f"/vtb-extractor-{mode}-{os.getpid()}"
+    shm_path = f"/dev/shm{shm_name}"
+    rust_cursor = RustArrowCursor.write_ipc_to_shm(shm_name, ipc_bytes, 2)
+    assert os.path.exists(shm_path)
+
+    if mode == "direct_drop":
+        del rust_cursor
+        gc.collect()
+        assert not os.path.exists(shm_path)
+        return
+
+    if mode == "unconsumed_capsule":
+        capsule = rust_cursor.__arrow_c_stream__()
+        del rust_cursor
+        del capsule
+        gc.collect()
+        assert not os.path.exists(shm_path)
+        return
+
+    staging_cols = [
+        ColumnSpec(ColumnDialect.PARQUET, "ID", PARQUET_TYPE_INT64),
+        ColumnSpec(ColumnDialect.PARQUET, "NAME", PARQUET_TYPE_STRING),
+    ]
+    extractor = OracleArrowStreamExtractor(ArrowExtractionConfig(batch_size=2))
+    cursors = [rust_cursor]
+    conn = SimpleNamespace(query_arrow=lambda sql, params=None, *, batch_size=8192: cursors.pop())
+    reader = extractor.extract_record_batch_reader(conn, "SELECT id, name FROM t", None, staging_cols)
+    if mode == "consume":
+        assert reader.read_all().to_pylist() == [{"ID": 1, "NAME": "a"}, {"ID": 2, "NAME": "b"}]
+        assert not os.path.exists(shm_path)
+        return
+
+    del rust_cursor
+    del reader
+    gc.collect()
+    assert not os.path.exists(shm_path)

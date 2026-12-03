@@ -170,7 +170,8 @@ async def test_build_mcp_config_and_well_known_discovery() -> None:
 
 @pytest.mark.anyio
 async def test_build_mcp_task_store_shm_fallback_to_memory() -> None:
-    """Verify build_mcp_task_store falls back to memory:// when POSIX SHM initialization fails."""
+    """Verify build_mcp_task_store falls back to memory:// on SHM error and deduplicates key_prefix natively."""
+    assert not hasattr(mcp_module, "_ShmChunkingCacheAdapter")
     shm_settings = ListenerSettings(
         global_config=None,
         mcp_task_cache_url="shm://goe-mcp-tasks-fallback-test",
@@ -183,16 +184,51 @@ async def test_build_mcp_task_store_shm_fallback_to_memory() -> None:
             raise OSError("Simulated POSIX SHM permission error")
         return real_async_cache(url, **kwargs)
 
-    with patch("goe.listener.mcp.AsyncCacheStore", side_effect=_fail_shm):
+    with patch("vertebra.agent.mcp.tasks.AsyncCacheStore", side_effect=_fail_shm):
         task_store = build_mcp_task_store(shm_settings)
     try:
         assert isinstance(task_store, CacheMCPTaskStore)
+        assert task_store._owns_store is True
         assert task_store._store.scheme == "memory"
-        assert getattr(task_store._store, "key_prefix", "") == ""
         assert task_store.key_prefix == "goe:mcp:task:"
+        assert task_store._relative_prefix == ""
+        assert task_store._store._key_prefix == "goe:mcp:task:"
         assert task_store.config.default_ttl_ms == 1_800_000
     finally:
         await task_store.aclose()
+
+    matching_store = AsyncCacheStore("memory://", key_prefix="goe:mcp:task:")
+    injected_matching = build_mcp_task_store(shm_settings, store=matching_store)
+    assert injected_matching._owns_store is False
+    assert injected_matching._relative_prefix == ""
+    await matching_store.aclose()
+
+    shared_store = AsyncCacheStore("memory://", key_prefix="shared:")
+    injected_shared = build_mcp_task_store(shm_settings, store=shared_store)
+    assert injected_shared._owns_store is False
+    assert injected_shared._relative_prefix == "goe:mcp:task:"
+    await shared_store.aclose()
+
+
+@pytest.mark.anyio
+async def test_build_mcp_task_store_large_shm_payload_roundtrip() -> None:
+    """Verify CacheMCPTaskStore persists a ~32 KiB task payload directly on native shm:// overflow arena."""
+    segment = f"goe-mcp-tasks-large-{secrets.token_hex(6)}"
+    url = f"shm://{segment}"
+    task_settings = ListenerSettings(global_config=None, mcp_task_cache_url=url)
+    task_store = build_mcp_task_store(task_settings)
+    try:
+        assert task_store._store.scheme == "shm"
+        assert task_store._relative_prefix == ""
+        created = await task_store.create("generate_status_report", "owner-large")
+        large_result = {"rows": [f"row-{idx:04d}-" + ("v" * 180) for idx in range(160)]}
+        await task_store.complete(created.task_id, large_result)
+        loaded = await task_store.get(created.task_id, "owner-large")
+        assert loaded.status == "completed"
+        assert loaded.result == large_result
+    finally:
+        await task_store.aclose()
+        (Path("/dev/shm") / segment).unlink(missing_ok=True)
 
 
 @pytest.mark.anyio

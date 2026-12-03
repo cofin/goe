@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import msgspec
 from vertebra.framework.queues import (
+    TASK_RELEASED,
     DeadLetterEntry,
     LaneConfig,
     QueueConfig,
@@ -26,6 +27,7 @@ from vertebra.framework.queues import (
     QueueService,
     TaskEnvelope,
     TaskLane,
+    TaskReleasedError,
     TaskRetryPolicy,
     WorkerRunner,
     task,
@@ -137,7 +139,6 @@ class GOECommandQueueBackend(GOEQueueBackend):
         self._lame_duck: LameDuckController | None = lame_duck
         self._active_lock = threading.Lock()
         self._active_jobs: dict[str, _ActiveJobHandle] = {}
-        self._settled_jobs: set[str] = set()
         self._released_count = 0
 
     @property
@@ -187,8 +188,6 @@ class GOECommandQueueBackend(GOEQueueBackend):
                     job_id=entry.job_id,
                     worker_id=entry.worker_id or self._config.consumer_name,
                 )
-                with self._active_lock:
-                    self._settled_jobs.discard(entry.job_id)
             return []
 
         envelopes: list[TaskEnvelope] = []
@@ -205,16 +204,10 @@ class GOECommandQueueBackend(GOEQueueBackend):
             envelopes.append(envelope)
         return envelopes
 
-    async def ack(self, envelope: TaskEnvelope) -> None:
-        """Acknowledge completion of envelope unless already settled via release_job or mark_job_cancelled."""
-        with self._active_lock:
-            already_settled = envelope.task_id in self._settled_jobs
-            self._settled_jobs.discard(envelope.task_id)
-        if already_settled:
-            self._forget_active_job(envelope.task_id)
-            return
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        """Acknowledge completion of envelope fenced by worker_id and attempt."""
         try:
-            await super().ack(envelope)
+            return await super().ack(envelope)
         finally:
             self._forget_active_job(envelope.task_id)
 
@@ -226,22 +219,12 @@ class GOECommandQueueBackend(GOEQueueBackend):
         delay_seconds: float | None = None,
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
-        """Handle task failure while releasing drained jobs and preserving already-settled or cancelled jobs."""
+        """Handle task failure while releasing drained jobs and preserving cancelled jobs."""
         if isinstance(error, _WorkerDrainError):
             await self.release_job(job_id=envelope.task_id, worker_id=self._config.consumer_name)
-            with self._active_lock:
-                self._settled_jobs.discard(envelope.task_id)
             self._forget_active_job(envelope.task_id)
             return None
         if isinstance(error, JobCancelledError):
-            with self._active_lock:
-                self._settled_jobs.discard(envelope.task_id)
-            self._forget_active_job(envelope.task_id)
-            return None
-        with self._active_lock:
-            already_settled = envelope.task_id in self._settled_jobs
-            self._settled_jobs.discard(envelope.task_id)
-        if already_settled:
             self._forget_active_job(envelope.task_id)
             return None
         try:
@@ -261,14 +244,11 @@ class GOECommandQueueBackend(GOEQueueBackend):
         worker_id: str | None = None,
         now: datetime | None = None,
     ) -> bool:
-        """Return an active claimed job to ready without incrementing ATTEMPT and mark it settled."""
+        """Return an active claimed job to ready without incrementing ATTEMPT."""
         released = await super().release_job(job_id=job_id, worker_id=worker_id, now=now)
-        with self._active_lock:
-            if released:
+        if released:
+            with self._active_lock:
                 self._released_count += 1
-                self._settled_jobs.add(job_id)
-            elif job_id in self._active_jobs:
-                self._settled_jobs.add(job_id)
         return released
 
     async def release_active_jobs(self, *, signal_drain: bool = True) -> int:
@@ -284,6 +264,10 @@ class GOECommandQueueBackend(GOEQueueBackend):
                 released_count += 1
             self._forget_active_job(handle.job_id)
         return released_count
+
+    async def on_drain(self) -> None:
+        """Native WorkerRunner drain hook releasing active claims before drain wait and close."""
+        await self.release_active_jobs(signal_drain=True)
 
     async def mark_job_cancelled(
         self,
@@ -309,8 +293,6 @@ class GOECommandQueueBackend(GOEQueueBackend):
                 reason=resolved_reason,
             )
         finally:
-            with self._active_lock:
-                self._settled_jobs.add(job_id)
             self._forget_active_job(job_id)
 
     async def close(self) -> None:
@@ -325,7 +307,6 @@ class GOECommandQueueBackend(GOEQueueBackend):
     def _register_active_job(self, *, job_id: str, execution_id: str, worker_id: str) -> _ActiveJobHandle:
         """Record or return the synchronization handle for a claimed job."""
         with self._active_lock:
-            self._settled_jobs.discard(job_id)
             existing = self._active_jobs.get(job_id)
             if existing is not None:
                 return existing
@@ -382,6 +363,7 @@ class GOEWorkerRunner(WorkerRunner):
         heartbeat_interval_seconds: float = 30.0,
         lease_seconds: int = 120,
         reap_interval_seconds: float = 60.0,
+        on_drain: Callable[[], Awaitable[None] | None] | None = None,
     ) -> None:
         resolved_lame_duck = (
             lame_duck
@@ -407,6 +389,7 @@ class GOEWorkerRunner(WorkerRunner):
             span_exporter=span_exporter,
             heartbeat_interval_seconds=runner_hb,
             reap_interval_seconds=reap_interval_seconds,
+            on_drain=on_drain,
         )
         self._goe_heartbeat_interval_seconds = resolved_hb
         self._lease_seconds = resolved_lease
@@ -720,8 +703,9 @@ def build_queue_config(
     max_concurrency: int = 2,
     lease_seconds: int = 120,
     poll_interval_seconds: float = 0.25,
+    on_drain: Callable[[], Awaitable[None] | None] | None = None,
 ) -> QueueConfig:
-    """Build a GOE QueueConfig with consumer_group='goe-workers' and stream_prefix='goe:queue'."""
+    """Build a GOE QueueConfig with consumer_group='goe-workers', stream_prefix='goe:queue', and optional on_drain."""
     resolved_worker_id = worker_id or _default_worker_id()
     resolved_lease = float(max(1, int(lease_seconds)))
     return QueueConfig(
@@ -734,6 +718,7 @@ def build_queue_config(
         consumer_name=resolved_worker_id,
         stream_prefix=GOE_QUEUE_STREAM_PREFIX,
         lease_ttl_seconds=resolved_lease,
+        on_drain=on_drain,
     )
 
 
@@ -751,10 +736,11 @@ def build_queue_plugin(
     poll_interval_seconds: float = 0.25,
     max_concurrency: int = 2,
     lame_duck: LameDuckController | None = None,
+    on_drain: Callable[[], Awaitable[None] | None] | None = None,
     retry_policy: TaskRetryPolicy | None = None,
     timeout_seconds: float = 3600.0,
 ) -> QueuePlugin:
-    """Construct a Vertebra QueuePlugin with GOEQueueBackend and registered goe.execute_command task."""
+    """Construct a Vertebra QueuePlugin with GOEQueueBackend, native on_drain, and goe.execute_command task."""
     resolved_lease = max(1, int(lease_seconds))
     resolved_heartbeat = (
         float(settings.heartbeat_interval)
@@ -766,6 +752,7 @@ def build_queue_plugin(
         max_concurrency=max_concurrency,
         lease_seconds=resolved_lease,
         poll_interval_seconds=poll_interval_seconds,
+        on_drain=on_drain,
     )
     resolved_backend = _resolve_command_backend(
         store=store,
@@ -774,6 +761,8 @@ def build_queue_plugin(
         config=config,
         lame_duck=lame_duck,
     )
+    if config.on_drain is None:
+        config = msgspec.structs.replace(config, on_drain=resolved_backend.on_drain)
     command_handler = _build_execute_command_handler(
         backend=resolved_backend,
         worker_id=config.consumer_name,
@@ -817,6 +806,7 @@ def build_worker_runner(
     health_port: int | None = None,
     health_probe_server: HealthProbeServer | None = None,
     span_exporter: SpanExporter | None = None,
+    on_drain: Callable[[], Awaitable[None] | None] | None = None,
 ) -> GOEWorkerRunner:
     """Build a multi-lane GOEWorkerRunner wired to QueueService, HealthProbeServer, and LameDuckController."""
     resolved_drain = (
@@ -868,6 +858,7 @@ def build_worker_runner(
             poll_interval_seconds=poll_interval_seconds,
             max_concurrency=total_concurrency,
             lame_duck=resolved_lame_duck,
+            on_drain=on_drain,
         )
         resolved_service = plugin.service
 
@@ -881,6 +872,7 @@ def build_worker_runner(
         heartbeat_interval_seconds=resolved_heartbeat,
         lease_seconds=lease_seconds,
         reap_interval_seconds=reap_interval_seconds,
+        on_drain=on_drain,
     )
 
 
@@ -1071,7 +1063,7 @@ def _build_execute_command_handler(
     cache: ListenerCache | None,
     executor: Callable[..., Awaitable[Any] | Any] | None,
     sinks_factory: Callable[[JobRecord], tuple[Any, ...]] | None,
-) -> Callable[..., Awaitable[dict[str, Any]]]:
+) -> Callable[..., Awaitable[Any]]:
     """Create the async goe.execute_command QueueService task callable."""
 
     async def _execute_command(
@@ -1087,7 +1079,7 @@ def _build_execute_command_handler(
         max_attempts: int | None = None,
         envelope: TaskEnvelope | None = None,
         **extra: Any,
-    ) -> dict[str, Any]:
+    ) -> Any:
         resolved_job_id = job_id or (envelope.task_id if envelope is not None else uuid4().hex)
         resolved_exec_id = execution_id or resolved_job_id
         resolved_table = _safe_table_key(table_key or owner_table or "")
@@ -1109,11 +1101,7 @@ def _build_execute_command_handler(
         if backend._is_draining():
             await backend.release_job(job_id=resolved_job_id, worker_id=worker_id)
             backend._forget_active_job(resolved_job_id)
-            return {
-                "job_id": resolved_job_id,
-                "execution_id": resolved_exec_id,
-                "status": "RELEASED",
-            }
+            return TASK_RELEASED
 
         now_dt = datetime.now(UTC)
         record = JobRecord(
@@ -1173,11 +1161,7 @@ def _build_execute_command_handler(
                 handle.drain_event.set()
                 await backend.release_job(job_id=resolved_job_id, worker_id=worker_id)
                 backend._forget_active_job(resolved_job_id)
-                return {
-                    "job_id": resolved_job_id,
-                    "execution_id": resolved_exec_id,
-                    "status": "RELEASED",
-                }
+                return TASK_RELEASED
             if handle.cancel_event.is_set():
                 await backend.mark_job_cancelled(
                     job_id=resolved_job_id,
@@ -1185,11 +1169,7 @@ def _build_execute_command_handler(
                     reason="Cancelled by operator",
                 )
                 await _emit_command_finished(cache_sink, execution_id=resolved_exec_id, status="CANCELLED")
-                return {
-                    "job_id": resolved_job_id,
-                    "execution_id": resolved_exec_id,
-                    "status": "CANCELLED",
-                }
+                return TASK_RELEASED
 
             await _emit_command_finished(cache_sink, execution_id=resolved_exec_id, status="SUCCEEDED")
             return {
@@ -1197,15 +1177,14 @@ def _build_execute_command_handler(
                 "execution_id": resolved_exec_id,
                 "status": "SUCCEEDED",
             }
+        except TaskReleasedError:
+            backend._forget_active_job(resolved_job_id)
+            raise
         except _WorkerDrainError:
             handle.drain_event.set()
             await backend.release_job(job_id=resolved_job_id, worker_id=worker_id)
             backend._forget_active_job(resolved_job_id)
-            return {
-                "job_id": resolved_job_id,
-                "execution_id": resolved_exec_id,
-                "status": "RELEASED",
-            }
+            return TASK_RELEASED
         except JobCancelledError as exc:
             await backend.mark_job_cancelled(
                 job_id=resolved_job_id,
@@ -1213,11 +1192,7 @@ def _build_execute_command_handler(
                 reason=str(exc) or "Cancelled by operator",
             )
             await _emit_command_finished(cache_sink, execution_id=resolved_exec_id, status="CANCELLED")
-            return {
-                "job_id": resolved_job_id,
-                "execution_id": resolved_exec_id,
-                "status": "CANCELLED",
-            }
+            return TASK_RELEASED
         except asyncio.CancelledError:
             if handle.cancel_event.is_set():
                 await asyncio.shield(
@@ -1240,11 +1215,7 @@ def _build_execute_command_handler(
                 handle.drain_event.set()
                 await backend.release_job(job_id=resolved_job_id, worker_id=worker_id)
                 backend._forget_active_job(resolved_job_id)
-                return {
-                    "job_id": resolved_job_id,
-                    "execution_id": resolved_exec_id,
-                    "status": "RELEASED",
-                }
+                return TASK_RELEASED
             if handle.cancel_event.is_set():
                 await backend.mark_job_cancelled(
                     job_id=resolved_job_id,
@@ -1252,11 +1223,7 @@ def _build_execute_command_handler(
                     reason=str(exc) or "Cancelled by operator",
                 )
                 await _emit_command_finished(cache_sink, execution_id=resolved_exec_id, status="CANCELLED")
-                return {
-                    "job_id": resolved_job_id,
-                    "execution_id": resolved_exec_id,
-                    "status": "CANCELLED",
-                }
+                return TASK_RELEASED
             logger.exception("Durable offload job %s (%s) failed", resolved_job_id, resolved_exec_id)
             await _emit_command_finished(cache_sink, execution_id=resolved_exec_id, status="FAILED")
             raise

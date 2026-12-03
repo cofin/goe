@@ -5,14 +5,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
-from vertebra.storage import ObjectMeta, PutResult, SyncObjectStore
+from vertebra.storage import GCSConfig, ObjectMeta, PutResult, SyncGcpTokenCache, SyncObjectStore
 
 from goe.filesystem.goe_dfs import (
     DFS_TYPE_DIRECTORY,
@@ -37,34 +38,45 @@ from goe.offload.offload_messages import OffloadMessages
 class RecordingSyncObjectStore:
     """Thin spy delegating to an in-memory SyncObjectStore while recording storage calls."""
 
-    def __init__(self, initial_objects: dict[str, bytes] | None = None) -> None:
+    def __init__(self, initial_objects: dict[str, bytes] | None = None, *, scheme: str = "memory") -> None:
         """Seed an in-memory SyncObjectStore and initialize call logs."""
         self._store = SyncObjectStore.from_memory()
+        self.scheme = scheme
         for key, payload in (initial_objects or {}).items():
             self._store.put(key, payload)
         self.put_calls: list[tuple[str, bool]] = []
+        self.put_kms_calls: list[str | None] = []
         self.put_file_calls: list[tuple[str, str]] = []
+        self.put_file_kms_calls: list[str | None] = []
         self.open_writer_calls: list[tuple[str, bool]] = []
+        self.open_writer_kms_calls: list[str | None] = []
         self.head_calls: list[str] = []
         self.exists_calls: list[str] = []
         self.list_calls: list[str] = []
         self.list_page_calls: list[tuple[str, str | None, int]] = []
         self.delete_calls: list[str] = []
+        self.delete_many_calls: list[tuple[list[str], int]] = []
         self.close_calls: int = 0
 
     def put(self, path: str, data: bytes, *, if_not_exists: bool = False, **kwargs: Any) -> PutResult:
         """Delegate put to SyncObjectStore and record if_not_exists preconditions."""
+        kms_key_name = kwargs.pop("kms_key_name", None)
         self.put_calls.append((path, if_not_exists))
+        self.put_kms_calls.append(kms_key_name)
         return self._store.put(path, data, if_not_exists=if_not_exists, **kwargs)
 
     def put_file(self, path: str, file_path: str | Path, **kwargs: Any) -> PutResult:
         """Delegate put_file to SyncObjectStore and record arguments."""
+        kms_key_name = kwargs.pop("kms_key_name", None)
         self.put_file_calls.append((path, str(file_path)))
+        self.put_file_kms_calls.append(kms_key_name)
         return self._store.put_file(path, file_path, **kwargs)
 
     def open_writer(self, path: str, *, if_not_exists: bool = False, **kwargs: Any) -> Any:
         """Delegate open_writer to SyncObjectStore and record preconditions."""
+        kms_key_name = kwargs.pop("kms_key_name", None)
         self.open_writer_calls.append((path, if_not_exists))
+        self.open_writer_kms_calls.append(kms_key_name)
         return self._store.open_writer(path, if_not_exists=if_not_exists, **kwargs)
 
     def get(self, path: str, **kwargs: Any) -> bytes:
@@ -100,6 +112,12 @@ class RecordingSyncObjectStore:
         """Delegate delete to SyncObjectStore and record deleted key."""
         self.delete_calls.append(path)
         self._store.delete(path)
+
+    def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
+        """Delegate delete_many to SyncObjectStore and record batch payload and batch_size."""
+        batch = list(paths)
+        self.delete_many_calls.append((batch, batch_size))
+        return self._store.delete_many(batch, batch_size=batch_size)
 
     def close(self) -> None:
         """Record close call and close the underlying in-memory SyncObjectStore."""
@@ -284,8 +302,8 @@ def test_stat_uri_uses_head_then_bounded_two_key_prefix_probe() -> None:
     assert service.stat_uri("gs://my-bucket/stage/missing") is None
 
 
-def test_delete_prefix_chunks_large_keysets_in_batches_of_1000() -> None:
-    """delete_prefix paginates 2,500 keys in 1,000-key pages and deletes each key on SyncObjectStore."""
+def test_delete_prefix_chunks_large_keysets_in_batches_of_1000(tmp_path: Path) -> None:
+    """delete_prefix paginates 2,500 keys and invokes native delete_many(batch, batch_size=DELETE_BATCH_LIMIT)."""
     initial = {f"stage/big/part-{i:04d}.parquet": b"x" for i in range(2500)}
     initial["stage/keep/part-0000.parquet"] = b"keep"
     store = RecordingSyncObjectStore(initial)
@@ -299,7 +317,12 @@ def test_delete_prefix_chunks_large_keysets_in_batches_of_1000() -> None:
 
     assert DELETE_BATCH_LIMIT == 1000
     assert service.delete_prefix("s3://my-bucket/stage/big", recursive=True) is True
-    assert len(store.delete_calls) == 2500
+    assert store.delete_calls == []
+    assert [(len(batch), batch_size) for batch, batch_size in store.delete_many_calls] == [
+        (1000, 1000),
+        (1000, 1000),
+        (500, 1000),
+    ]
     assert [call[2] for call in store.list_page_calls] == [1000, 1000, 1000]
     assert len(store.list("stage/big/")) == 0
     assert service.read_bytes("s3://my-bucket/stage/keep/part-0000.parquet") == b"keep"
@@ -316,6 +339,18 @@ def test_delete_prefix_chunks_large_keysets_in_batches_of_1000() -> None:
     )
     assert native_service.delete_prefix("s3://native-bucket/stage/native", recursive=True) is True
     assert native_store.list("stage/native/") == []
+
+    local_root = tmp_path / "local-delete-many"
+    local_root.mkdir(parents=True, exist_ok=True)
+    local_store = SyncObjectStore.from_local(local_root)
+    for idx in range(15):
+        local_store.put(f"stage/tree/sub/part-{idx:02d}.parquet", b"z")
+    local_store.put("stage/keep.parquet", b"stay")
+    local_store.close()
+    with StagingStorageService(messages=OffloadMessages(), local_root=local_root) as local_service:
+        assert local_service.delete_prefix(f"file://{local_root}/stage/tree", recursive=True) is True
+        assert local_service.stat_uri(f"file://{local_root}/stage/tree") is None
+        assert local_service.read_bytes(f"file://{local_root}/stage/keep.parquet") == b"stay"
 
 
 def test_streaming_conditional_upload_and_container_exists(
@@ -485,7 +520,12 @@ def test_uri_helpers_and_sqlspec_object_store_backend_resolution(tmp_path: Path)
     ("uri", "expected_option_key", "expected_option_value"),
     [
         ("abfss://cnt@myacct.dfs.core.windows.net/stage/orders", "account", "myacct"),
+        ("abfs://cnt@myacct.dfs.core.windows.net/stage/orders", "account", "myacct"),
         ("adl://myacct.dfs.core.windows.net/cnt/stage/orders", "account", "myacct"),
+        ("az://cnt@myacct.blob.core.windows.net/stage/orders", "account", "myacct"),
+        ("azure://cnt@myacct.blob.core.windows.net/stage/orders", "account", "myacct"),
+        ("wasb://cnt@myacct.blob.core.windows.net/stage/orders", "account", "myacct"),
+        ("wasbs://cnt@myacct.blob.core.windows.net/stage/orders", "account", "myacct"),
         ("oci://stage-bucket@my-tenancy/stage/orders", "namespace", "my-tenancy"),
         (
             "r2://stage-bucket@0123456789abcdef0123456789abcdef/stage/orders",
@@ -499,16 +539,121 @@ def test_resolve_sqlspec_backend_merges_uri_account_into_options(
     expected_option_key: str,
     expected_option_value: str,
 ) -> None:
-    """resolve_sqlspec_backend extracts embedded Azure/OCI/R2 URI account metadata into ObjectStoreBackend options."""
+    """resolve_sqlspec_backend delegates URI coordinate normalization and option overrides to ObjectStoreBackend."""
     backend = StagingStorageService.resolve_sqlspec_backend(uri)
-    assert isinstance(backend, ObjectStoreBackend)
-    assert backend.sync_store.options.get(expected_option_key) == expected_option_value
+    try:
+        assert isinstance(backend, ObjectStoreBackend)
+        assert backend.base_path == "stage/orders"
+        assert backend.sync_store.options.get(expected_option_key) == expected_option_value
+    finally:
+        backend.close()
 
     overridden = StagingStorageService.resolve_sqlspec_backend(
         uri,
         options={expected_option_key: "explicit-override"},
     )
-    assert overridden.sync_store.options.get(expected_option_key) == "explicit-override"
+    try:
+        assert overridden.sync_store.options.get(expected_option_key) == "explicit-override"
+    finally:
+        overridden.close()
+
+
+def test_resolve_sqlspec_backend_normalizes_s3a_natively() -> None:
+    """resolve_sqlspec_backend delegates s3a:// normalization directly to ObjectStoreBackend."""
+    backend = StagingStorageService.resolve_sqlspec_backend("s3a://stage-bucket/stage/orders")
+    try:
+        assert backend.protocol == "s3"
+        assert backend.store_uri == "s3://stage-bucket"
+        assert backend.base_path == "stage/orders"
+    finally:
+        backend.close()
+
+
+def test_gcs_cmek_kms_key_forwarding_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """StagingStorageService forwards kms_key_name onto GCSConfig, validates bad keys, and forwards per-write CMEK."""
+    kms_key = "projects/p/locations/us/keyRings/ring-a/cryptoKeys/key-a"
+    fake_cache = SyncGcpTokenCache(
+        {"allow_ambient_adc": "true", "project_id": "p"},
+        ["https://www.googleapis.com/auth/cloud-platform"],
+    )
+    with (
+        patch("goe.filesystem.storage_service.build_gcp_auth_options", return_value={"allow_ambient_adc": "true"}),
+        patch("goe.filesystem.storage_service.build_gcp_token_cache", return_value=fake_cache),
+    ):
+        with StagingStorageService(
+            messages=OffloadMessages(),
+            scheme="gs",
+            container="cmek-bucket",
+            google_kms_key_name=kms_key,
+        ) as gcs_service:
+            assert isinstance(gcs_service.client, SyncObjectStore)
+            assert gcs_service.client.options.get("kms_key_name") == kms_key
+
+        split_cfg = SimpleNamespace(
+            google_kms_key_ring_project="ring-proj",
+            google_kms_key_ring_location="us-central1",
+            google_kms_key_ring_name="ring-b",
+        )
+        captured_cfgs: list[GCSConfig] = []
+        mem_store = SyncObjectStore.from_memory()
+
+        def capture_from_config(cfg: GCSConfig, *, token_cache: SyncGcpTokenCache | None = None) -> SyncObjectStore:
+            _ = token_cache
+            captured_cfgs.append(cfg)
+            return mem_store
+
+        with patch.object(SyncObjectStore, "from_config", side_effect=capture_from_config):
+            split_service = StagingStorageService(
+                messages=OffloadMessages(),
+                scheme="gs",
+                container="cmek-split",
+                google_kms_key_name="key-b",
+                config=split_cfg,
+            )
+            split_service.close()
+        assert len(captured_cfgs) == 1
+        assert (
+            captured_cfgs[0].kms_key_name == "projects/ring-proj/locations/us-central1/keyRings/ring-b/cryptoKeys/key-b"
+        )
+
+        with pytest.raises(GOEDfsException, match="invalid GCS kms_key_name"):
+            StagingStorageService(
+                messages=OffloadMessages(),
+                scheme="gs",
+                container="cmek-bad",
+                google_kms_key_name="bad-key",
+            )
+
+    monkeypatch.setattr("goe.filesystem.storage_service.STREAMING_UPLOAD_THRESHOLD_BYTES", 8)
+    spy_gcs = RecordingSyncObjectStore(scheme="gs")
+    per_write_service = StagingStorageService(
+        messages=OffloadMessages(),
+        scheme="gs",
+        do_not_connect=True,
+        google_kms_key_name=kms_key,
+        backend_overrides={"gs://cmek-bkt": spy_gcs},
+    )
+    adapter = CloudStorageDfsAdapter(
+        messages=OffloadMessages(),
+        scheme="gs",
+        do_not_connect=True,
+        storage_service=per_write_service,
+    )
+    adapter.write("gs://cmek-bkt/stage/inline.txt", b"hi", overwrite=False)
+    small_file = tmp_path / "small.bin"
+    small_file.write_bytes(b"1234")
+    adapter.copy_from_local(str(small_file), "gs://cmek-bkt/stage/small.bin", overwrite=False)
+    adapter.copy_from_local(str(small_file), "gs://cmek-bkt/stage/over.bin", overwrite=True)
+    large_file = tmp_path / "large.bin"
+    large_file.write_bytes(b"0123456789abcdef")
+    adapter.copy_from_local(str(large_file), "gs://cmek-bkt/stage/large.bin", overwrite=False)
+
+    assert spy_gcs.put_kms_calls == [kms_key, kms_key]
+    assert spy_gcs.put_file_kms_calls == [kms_key]
+    assert spy_gcs.open_writer_kms_calls == [kms_key]
 
 
 def test_storage_service_close_and_context_manager_close_only_owned_stores(tmp_path: Path) -> None:
@@ -555,7 +700,10 @@ def test_storage_service_close_and_context_manager_close_only_owned_stores(tmp_p
         do_not_connect=True,
         client=injected_sync_client,
     )
+    wrapped_backend = service_wrapped_client._auto_backend_store
+    assert isinstance(wrapped_backend, ObjectStoreBackend)
     service_wrapped_client.close()
+    assert wrapped_backend.closed is True
     injected_sync_client.put("probe/still-open.txt", b"ok")
     assert injected_sync_client.get("probe/still-open.txt") == b"ok"
     injected_sync_client.close()

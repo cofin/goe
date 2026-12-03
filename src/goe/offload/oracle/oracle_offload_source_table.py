@@ -774,14 +774,7 @@ class OracleSourceTable(OffloadSourceTableInterface):
         with reg.adm_session(action="arrow_sample") as driver:
             result = driver.select_to_arrow(sql, return_format="batches", batch_size=10_000)
             payload = result.data if hasattr(result, "data") else result
-            if payload is None:
-                raw_batches: list[Any] = []
-            elif isinstance(payload, dict):
-                raw_batches = [payload]
-            elif hasattr(payload, "to_batches"):
-                raw_batches = list(payload.to_batches())
-            else:
-                raw_batches = list(payload)
+            raw_batches: list[Any] = list(payload) if payload is not None else []
 
         results = []
         for col in columns_to_sample:
@@ -817,30 +810,11 @@ class OracleSourceTable(OffloadSourceTableInterface):
 
     @staticmethod
     def _extract_arrow_batch_values(batch: Any, column_name: str) -> list[Any]:
-        """Extract values for ``column_name`` from an Arrow batch or dictionary case-insensitively."""
+        """Extract values for ``column_name`` from an Arrow ``RecordBatch`` case-insensitively."""
         target_upper = column_name.upper()
-        target_lower = column_name.lower()
-        if isinstance(batch, dict):
-            if target_upper in batch:
-                return list(batch[target_upper])
-            if target_lower in batch:
-                return list(batch[target_lower])
-            folded = {str(key).upper(): val for key, val in batch.items()}
-            return list(folded.get(target_upper, ()))
-        if hasattr(batch, "schema") and hasattr(batch, "column"):
-            schema_names = getattr(batch.schema, "names", ())
-            for idx, field_name in enumerate(schema_names):
-                if str(field_name).upper() == target_upper:
-                    return list(batch.column(idx).to_pylist())
-            return []
-        if hasattr(batch, "to_pydict"):
-            pydict = batch.to_pydict()
-            if target_upper in pydict:
-                return list(pydict[target_upper])
-            if target_lower in pydict:
-                return list(pydict[target_lower])
-            folded = {str(key).upper(): val for key, val in pydict.items()}
-            return list(folded.get(target_upper, ()))
+        for idx, field_name in enumerate(batch.schema.names):
+            if str(field_name).upper() == target_upper:
+                return list(batch.column(idx).to_pylist())
         return []
 
     def _columns_getter(self):

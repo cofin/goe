@@ -40,7 +40,7 @@ sources:
 # Google Cloud Run & Container Deployment
 
 <!-- truth: start -->
-- Cloud Run images install the `uv_build` wheel (`goe_framework-<version>-py3-none-any.whl`) and `vertebra-core>=0.8.0` companion wheels into Python 3.12 with `uv` on `google/cloud-sdk:slim`.
+- Cloud Run images install the `uv_build` wheel (`goe_framework-<version>-py3-none-any.whl`) and `vertebra-core>=0.9.0` companion wheels into Python 3.12 with `uv` on `google/cloud-sdk:slim`.
 - Single-service deployments run `goe listener start --with-workers` (`vtb run goe.listener.app:create_app --with-workers`), while split topologies run HTTP ingress with `goe listener start --no-workers` and dedicated workers with `goe listener worker` (`vtb run goe.listener.app:create_app --worker-only`).[^listener-cmd][^server-cmd][^worker-cmd]
 - Cloud Run IAP authentication is enabled with `OFFLOAD_LISTENER_ENABLE_IAP=true` and `OFFLOAD_LISTENER_JWT_AUDIENCE`, alongside constant-time `x-goe-console-key` or `Authorization: Bearer` tokens.[^listener-settings]
 - `CgroupQuota.detect()` sizes default HTTP worker counts from Linux cgroup CPU limits and clamps DuckDB memory to 75% of the container memory limit.[^cgroup-quota]
@@ -53,7 +53,7 @@ GOE runs in Google Cloud Run both as batch **Cloud Run Jobs** (`goe connect`, `g
 
 - **Base Image**: `google/cloud-sdk:slim` with `uv` and Python 3.12 (`docs/google_cloud_run/Dockerfile`).
 - **Wheel Installation**: Installs `goe_framework-<version>-py3-none-any.whl` into `${OFFLOAD_HOME}/.venv` and places `${OFFLOAD_HOME}/.venv/bin` on `PATH`.
-- **Vertebra Companion Wheels**: `vertebra-core[oracle,bigquery,duckdb,storage,uvloop]>=0.8.0` supplies pure-Rust Oracle TTC, BigQuery Arrow ingest, DuckDB 2.0, multicloud object storage, and the bundled `vtb` server runtime with no build toolchain in the container.
+- **Vertebra Companion Wheels**: `vertebra-core[oracle,bigquery,duckdb,storage,uvloop]>=0.9.0` supplies pure-Rust Oracle TTC, BigQuery Arrow ingest, DuckDB 2.0, multicloud object storage, and the bundled `vtb` server runtime with no build toolchain in the container.
 - **Entrypoint**: Uses `ENTRYPOINT ["goe"]` with default `CMD ["listener", "start", "--with-workers"]` on port `8080`.
 
 ## Listener Deployment Topologies

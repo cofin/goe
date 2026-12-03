@@ -188,12 +188,12 @@ def test_pyproject_declares_vertebra_mssql_and_uv_build() -> None:
 
     core_deps = data["project"]["dependencies"]
     opt_deps = data["project"]["optional-dependencies"]
-    assert "vertebra-core[oracle,bigquery,duckdb,storage,uvloop]>=0.8.0" in core_deps
+    assert "vertebra-core[oracle,bigquery,duckdb,storage,uvloop]>=0.9.0" in core_deps
     assert "certifi>=2024.8.30" in core_deps
-    assert "sqlspec[performance,oracledb]>=0.74.2" in core_deps
-    assert "vertebra-core[mssql]>=0.8.0" in opt_deps["sql_server"]
-    assert "vertebra-core[mssql]>=0.8.0" in opt_deps["mssql"]
-    assert "vertebra-core[mssql]>=0.8.0" in opt_deps["synapse"]
+    assert "sqlspec[performance,oracledb]>=0.74.3" in core_deps
+    assert "vertebra-core[mssql]>=0.9.0" in opt_deps["sql_server"]
+    assert "vertebra-core[mssql]>=0.9.0" in opt_deps["mssql"]
+    assert "vertebra-core[mssql]>=0.9.0" in opt_deps["synapse"]
 
     retired_prefixes = (
         "litestar",

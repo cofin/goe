@@ -762,7 +762,7 @@ async def test_mcp_run_stdio_server_contract() -> None:
             assert status_payload["status"] == "OK"
             prompt_payload = by_id[3]["result"]["messages"][0]["content"]["text"]
             assert "SH.SALES" in prompt_payload
-            assert by_id[4]["error"]["code"] == -32602
+            assert by_id[4]["error"]["code"] == -32021
             assert store.list_jobs() == []
 
 

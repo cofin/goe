@@ -11,7 +11,7 @@ from google.cloud import bigquery
 from vertebra._bigquery import SyncBigQueryClient
 from vertebra._vertebra import BigQueryError
 
-from goe.config.gcp_credentials import build_gcp_auth_options
+from goe.config.gcp_credentials import build_gcp_auth_options, build_gcp_token_cache
 from goe.observability.bigquery import (
     record_bigquery_job_metadata,
     record_bigquery_stream_metadata,
@@ -93,6 +93,7 @@ class BigQueryIngestStrategyProtocol(Protocol):
         bq_client: Any,
         log_fn: Callable[..., None] | None = None,
         write_client: Any = None,
+        token_cache: object | None = None,
     ) -> BigQueryLoadResult:
         """Execute or dry-run the BigQuery ingestion request and return a BigQueryLoadResult."""
 
@@ -117,8 +118,10 @@ class GcsLoadJobStrategy:
         bq_client: Any,
         log_fn: Callable[..., None] | None = None,
         write_client: Any = None,
+        token_cache: object | None = None,
     ) -> BigQueryLoadResult:
         """Run a BigQuery load_table_from_uri job for staged GCS files."""
+        _ = (write_client, token_cache)
         if not request.source_uri:
             raise BackendApiException("GcsLoadJobStrategy requires a non-empty source_uri")
         job_config = build_staging_load_job_config(
@@ -180,6 +183,7 @@ class DirectArrowUploadStrategy:
         bq_client: Any,
         log_fn: Callable[..., None] | None = None,
         write_client: Any = None,
+        token_cache: object | None = None,
     ) -> BigQueryLoadResult:
         """Stream an in-memory Arrow Table, RecordBatchReader, or RecordBatch via SyncBigQueryClient.append_arrow."""
         _ = bq_client
@@ -202,6 +206,7 @@ class DirectArrowUploadStrategy:
             operation="direct_arrow_load",
             cmd=cmd,
             write_client=write_client,
+            token_cache=token_cache,
             log_fn=log_fn,
             completion_prefix="BigQuery direct Arrow stream",
         )
@@ -224,6 +229,7 @@ class StorageWriteStreamStrategy:
         bq_client: Any,
         log_fn: Callable[..., None] | None = None,
         write_client: Any = None,
+        token_cache: object | None = None,
     ) -> BigQueryLoadResult:
         """Stream Arrow IPC batches into a PENDING stream, finalize, and atomically commit via SyncBigQueryClient."""
         _ = bq_client
@@ -246,6 +252,7 @@ class StorageWriteStreamStrategy:
             operation="storage_write",
             cmd=cmd,
             write_client=write_client,
+            token_cache=token_cache,
             log_fn=log_fn,
             completion_prefix="BigQuery Storage Write stream",
         )
@@ -361,6 +368,7 @@ def _execute_arrow_stream_append(
     operation: str,
     cmd: str,
     write_client: Any,
+    token_cache: object | None,
     log_fn: Callable[..., None] | None,
     completion_prefix: str,
 ) -> BigQueryLoadResult:
@@ -379,15 +387,16 @@ def _execute_arrow_stream_append(
         )
     output_bytes = len(ipc_bytes)
     owns_client = write_client is None
-    client: Any = (
-        SyncBigQueryClient(
+    if owns_client:
+        resolved_token_cache = token_cache if token_cache is not None else build_gcp_token_cache()
+        client: Any = SyncBigQueryClient(
             project_id=request.project,
             labels=dict(request.labels) or None,
             auth_options=build_gcp_auth_options(),
+            token_cache=resolved_token_cache,
         )
-        if owns_client
-        else write_client
-    )
+    else:
+        client = write_client
     try:
         with traced_bigquery_job(operation, request.project) as bq_job:
             try:

@@ -447,41 +447,20 @@ class StagingStorageService:
         token_cache = kwargs.pop("token_cache", None)
         if norm_scheme == OFFLOAD_FS_SCHEME_GS and token_cache is None:
             token_cache = build_gcp_token_cache()
-        options_raw = kwargs.pop("options", None)
-        merged_options: dict[str, str] = dict(options_raw or {})
-        uri_account = StagingStorageService._extract_uri_account(norm_scheme, raw_netloc)
-        if uri_account:
-            if norm_scheme in AZURE_STORAGE_SCHEMES:
-                merged_options.setdefault("account", uri_account)
-            elif norm_scheme == OFFLOAD_FS_SCHEME_OCI:
-                merged_options.setdefault("namespace", uri_account)
-            elif norm_scheme == OFFLOAD_FS_SCHEME_R2:
-                merged_options.setdefault("account_id", uri_account)
-        norm_uri = StagingStorageService.normalize_object_store_uri(uri)
-        if merged_options:
-            kwargs["options"] = merged_options
-        return ObjectStoreBackend(norm_uri, token_cache=token_cache, **kwargs)
+        target_uri = (
+            f"az://{raw_netloc}{path}" if norm_scheme in (OFFLOAD_FS_SCHEME_WASB, OFFLOAD_FS_SCHEME_WASBS) else uri
+        )
+        return ObjectStoreBackend(target_uri, token_cache=token_cache, **kwargs)
 
     def close(self) -> None:
         """Idempotently close every owned SyncObjectStore while leaving caller-injected stores untouched."""
         auto_client = self._auto_client
         auto_backend = self._auto_backend_store
-        injected_ids: set[int] = set()
-        for override in self._backend_overrides.values():
-            injected_ids.add(id(override))
-            override_sync = getattr(override, "sync_store", None)
-            if override_sync is not None:
-                injected_ids.add(id(override_sync))
+        injected_ids: set[int] = {id(override) for override in self._backend_overrides.values()}
         if self._client is not None and self._client is not auto_client:
             injected_ids.add(id(self._client))
-            client_sync = getattr(self._client, "sync_store", None)
-            if client_sync is not None:
-                injected_ids.add(id(client_sync))
         if self._backend_store is not None and self._backend_store is not auto_backend:
             injected_ids.add(id(self._backend_store))
-            backend_sync = getattr(self._backend_store, "sync_store", None)
-            if backend_sync is not None:
-                injected_ids.add(id(backend_sync))
 
         owned_stores: list[Any] = list(self._stores.values())
         self._stores.clear()
@@ -495,9 +474,6 @@ class StagingStorageService:
             owned_stores.append(auto_client)
         if auto_backend is not None:
             owned_stores.append(auto_backend)
-            sync_store = getattr(auto_backend, "sync_store", None)
-            if sync_store is not None:
-                owned_stores.append(sync_store)
 
         seen_ids: set[int] = set()
         first_error: Exception | None = None
@@ -723,7 +699,14 @@ class StagingStorageService:
             return None
 
         store = self._require_store(norm_scheme, container, raw_netloc=raw_netloc, uri_account=uri_account)
-        self._put_file_payload(store, target_path, local_path, overwrite=overwrite, conflict_label=target_path)
+        self._put_file_payload(
+            store,
+            target_path,
+            local_path,
+            overwrite=overwrite,
+            conflict_label=target_path,
+            scheme=norm_scheme,
+        )
         return True
 
     def _download_file_impl(self, dfs_path: str, local_path: str, *, overwrite: bool = False) -> None:
@@ -792,7 +775,7 @@ class StagingStorageService:
             return
 
         store = self._require_store(norm_scheme, container, raw_netloc=raw_netloc, uri_account=uri_account)
-        self._put_bytes_payload(store, path, payload, overwrite=overwrite, conflict_label=path)
+        self._put_bytes_payload(store, path, payload, overwrite=overwrite, conflict_label=path, scheme=norm_scheme)
 
     def _stat_uri_impl(self, dfs_path: str) -> dict[str, Any] | None:
         """Stat an exact object via head(key), falling back to a bounded 2-key prefix probe."""
@@ -970,6 +953,7 @@ class StagingStorageService:
         *,
         overwrite: bool,
         conflict_label: str,
+        scheme: str = OFFLOAD_FS_SCHEME_FILE,
     ) -> None:
         """Write bytes to store, raising GOEDfsException when overwrite=False conflicts."""
         target_store, qualified_key = self._unwrap_store_and_key(store, key)
@@ -979,8 +963,9 @@ class StagingStorageService:
             except (PreconditionError, FileExistsError) as exc:
                 raise GOEDfsException(f"Cannot write to existing file: {conflict_label}") from exc
             return
+        kms_kwargs = self._write_kms_kwargs(target_store, scheme)
         try:
-            target_store.put(qualified_key, payload, if_not_exists=not overwrite)
+            target_store.put(qualified_key, payload, if_not_exists=not overwrite, **kms_kwargs)
         except (PreconditionError, FileExistsError) as exc:
             raise GOEDfsException(f"Cannot write to existing file: {conflict_label}") from exc
 
@@ -992,6 +977,7 @@ class StagingStorageService:
         *,
         overwrite: bool,
         conflict_label: str,
+        scheme: str = OFFLOAD_FS_SCHEME_FILE,
     ) -> None:
         """Upload local_path to store using put_file or conditional put/open_writer when overwrite=False."""
         target_store, qualified_key = self._unwrap_store_and_key(store, key)
@@ -1002,16 +988,17 @@ class StagingStorageService:
             except (PreconditionError, FileExistsError) as exc:
                 raise GOEDfsException(f"Cannot copy file over existing file: {conflict_label}") from exc
             return
+        kms_kwargs = self._write_kms_kwargs(target_store, scheme)
         if overwrite:
-            target_store.put_file(qualified_key, source)
+            target_store.put_file(qualified_key, source, **kms_kwargs)
             return
         try:
             if source.stat().st_size <= STREAMING_UPLOAD_THRESHOLD_BYTES:
-                target_store.put(qualified_key, source.read_bytes(), if_not_exists=True)
+                target_store.put(qualified_key, source.read_bytes(), if_not_exists=True, **kms_kwargs)
             else:
                 with (
                     source.open("rb") as reader,
-                    target_store.open_writer(qualified_key, if_not_exists=True) as writer,
+                    target_store.open_writer(qualified_key, if_not_exists=True, **kms_kwargs) as writer,
                 ):
                     shutil.copyfileobj(reader, writer, length=STREAMING_UPLOAD_THRESHOLD_BYTES)
         except (PreconditionError, FileExistsError) as exc:
@@ -1093,15 +1080,16 @@ class StagingStorageService:
         target_store.delete(qualified_key)
 
     def _delete_batch(self, store: Any, batch: list[str]) -> None:
-        """Delete a bounded batch of at most DELETE_BATCH_LIMIT keys via SyncObjectStore.delete."""
+        """Delete a bounded batch of at most DELETE_BATCH_LIMIT keys via SyncObjectStore.delete_many."""
         target_store, _, base_prefix = self._unwrap_store_with_base(store, "")
         qualified_batch = [f"{base_prefix}/{item}".strip("/") if base_prefix else item for item in batch]
+        if not qualified_batch:
+            return
         if isinstance(target_store, ObjectStoreBase):
             for key in qualified_batch:
                 target_store.delete_sync(key)
             return
-        for key in qualified_batch:
-            target_store.delete(key)
+        target_store.delete_many(qualified_batch, batch_size=DELETE_BATCH_LIMIT)
 
     def _probe_store_root(self, store: Any) -> None:
         """Issue a single-key root page probe to verify container reachability."""
@@ -1211,6 +1199,7 @@ class StagingStorageService:
                     target_service_account=auth_opts.get("target_service_account"),
                     quota_project_id=auth_opts.get("quota_project_id"),
                     endpoint=self._config_only("gcs_endpoint"),
+                    kms_key_name=self._resolve_gcs_kms_key_name(),
                 )
                 return SyncObjectStore.from_config(gcs_cfg, token_cache=token_cache)
 
@@ -1360,21 +1349,30 @@ class StagingStorageService:
         env_val = os.environ.get(env_name)
         return env_val if env_val else None
 
-    @staticmethod
-    def _extract_uri_account(norm_scheme: str, raw_netloc: str) -> str | None:
-        """Extract an embedded account or namespace identifier from an Azure, OCI, or R2 URI netloc."""
-        if not raw_netloc:
+    def _resolve_gcs_kms_key_name(self) -> str | None:
+        """Return the configured Cloud KMS resource name for GCS CMEK writes, expanding ring parts when set."""
+        key_name = self._google_kms_key_name
+        if not key_name:
             return None
-        if norm_scheme in AZURE_STORAGE_SCHEMES:
-            if norm_scheme == OFFLOAD_FS_SCHEME_ADL and "@" not in raw_netloc and "." in raw_netloc:
-                return raw_netloc.split(".", maxsplit=1)[0] or None
-            if "@" in raw_netloc:
-                _, _, fq_host = raw_netloc.partition("@")
-                return fq_host.split(".", maxsplit=1)[0] or None
-        elif norm_scheme in (OFFLOAD_FS_SCHEME_OCI, OFFLOAD_FS_SCHEME_R2) and "@" in raw_netloc:
-            _, _, extra = raw_netloc.partition("@")
-            return extra or None
-        return None
+        if key_name.startswith("projects/"):
+            return key_name
+        location = self._config_only("google_kms_key_ring_location")
+        ring = self._config_only("google_kms_key_ring_name")
+        project = (
+            self._config_only("google_kms_key_ring_project")
+            or self._config_or_env("google_cloud_project", "GOOGLE_CLOUD_PROJECT")
+            or self._config_or_env("bigquery_dataset_project", "BIGQUERY_DATASET_PROJECT")
+        )
+        if project and location and ring:
+            return f"projects/{project}/locations/{location}/keyRings/{ring}/cryptoKeys/{key_name}"
+        return key_name
+
+    def _write_kms_kwargs(self, target_store: Any, scheme: str) -> dict[str, str]:
+        """Return per-write kms_key_name kwargs when writing to a GCS store with CMEK configured."""
+        if scheme != OFFLOAD_FS_SCHEME_GS or getattr(target_store, "scheme", None) != OFFLOAD_FS_SCHEME_GS:
+            return {}
+        kms_key = self._resolve_gcs_kms_key_name()
+        return {"kms_key_name": kms_key} if kms_key else {}
 
     @staticmethod
     def _canonical_store_scheme(scheme: str) -> str:

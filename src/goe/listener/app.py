@@ -40,7 +40,7 @@ from goe.listener.jobs.store import (
     JobStoreProtocol,
     create_job_store,
 )
-from goe.listener.jobs.worker import GOECommandQueueBackend, build_queue_plugin
+from goe.listener.jobs.worker import build_queue_plugin
 from goe.listener.mcp import ConfirmationGate, build_agent_plugin, build_mcp_task_store
 from goe.listener.security import build_security_plugin
 from goe.listener.services.operations import ListenerOperationsService, get_operations_service
@@ -181,9 +181,6 @@ def create_app(
         _bind_state_attr(app_instance, "job_store", resolved_job_store)
 
     async def _on_shutdown() -> None:
-        backend = queue_plugin.service.backend
-        if isinstance(backend, GOECommandQueueBackend):
-            await backend.release_active_jobs(signal_drain=True)
         await resolved_cache.aclose()
 
     previous_creating = _creating_app

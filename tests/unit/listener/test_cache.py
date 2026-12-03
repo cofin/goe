@@ -173,13 +173,28 @@ async def test_listener_cache_cross_instance_invalidation_on_shared_store() -> N
 
 
 @pytest.mark.anyio
-async def test_listener_cache_large_shm_payload_and_struct_roundtrip(shm_cache_url: str) -> None:
-    """Verify large payloads (>856 bytes) chunk cleanly on shm:// and FrozenBaseStruct types round-trip."""
+@pytest.mark.parametrize(
+    ("column_count", "min_bytes"),
+    [
+        (160, 8_192),
+        (620, 32_768),
+    ],
+)
+async def test_listener_cache_large_shm_payload_and_struct_roundtrip(
+    shm_cache_url: str,
+    column_count: int,
+    min_bytes: int,
+) -> None:
+    """Verify multi-KiB payloads (>=8 KiB and >=32 KiB) use native shm:// overflow arena with zero #c: chunks."""
     cache_a = ListenerCache(max_entries=128, default_ttl_seconds=60.0, cache_url=shm_cache_url)
     cache_b = ListenerCache(max_entries=128, default_ttl_seconds=60.0, cache_url=shm_cache_url)
 
-    large_columns = [{"column_name": f"COL_{idx:03d}", "data_type": "VARCHAR2(4000)"} for idx in range(40)]
+    large_columns = [{"column_name": f"COL_{idx:03d}", "data_type": "VARCHAR2(4000)"} for idx in range(column_count)]
     await cache_a.set("tables:SH:SALES:columns", large_columns)
+    raw_stored = await cache_a.store.get("d:tables:SH:SALES:columns")
+    assert raw_stored is not None
+    assert len(raw_stored) >= min_bytes
+    assert await cache_a.store.get("d:tables:SH:SALES:columns#c:0") is None
     assert await cache_b.get("tables:SH:SALES:columns") == large_columns
 
     exec_id = ExecutionId.from_str("00000000-0000-0000-0000-000000000042")
@@ -393,18 +408,29 @@ async def test_listener_cache_schema_tables_and_system_prefix_generations() -> N
 
 
 @pytest.mark.anyio
-async def test_listener_cache_shm_overwrite_cleans_stale_chunk_keys(shm_cache_url: str) -> None:
-    """Verify overwriting a chunked shm:// value with an unchunked value removes prior #c:N chunk keys."""
-    cache = ListenerCache(max_entries=128, default_ttl_seconds=60.0, cache_url=shm_cache_url)
+async def test_listener_cache_shm_native_overflow_overwrite_and_sizing(shm_cache_url: str) -> None:
+    """Verify native shm:// overflow arena handles overflow-to-inline overwrites and custom sizing without #c: chunks."""
+    assert not hasattr(cache_module, "_CHUNK_HEADER_PREFIX")
+    cache = ListenerCache(
+        max_entries=128,
+        default_ttl_seconds=60.0,
+        cache_url=shm_cache_url,
+        max_value_bytes=131_072,
+        arena_bytes=2 * 1024 * 1024,
+    )
     try:
-        large_payload = [{"column_name": f"COL_{idx:03d}", "data_type": "VARCHAR2(4000)"} for idx in range(30)]
+        large_payload = [{"column_name": f"COL_{idx:03d}", "data_type": "VARCHAR2(4000)"} for idx in range(150)]
         await cache.set("tables:SH:SALES:columns", large_payload)
-        assert await cache.store.get("d:tables:SH:SALES:columns#c:0") is not None
+        assert await cache.get("tables:SH:SALES:columns") == large_payload
+        assert await cache.store.get("d:tables:SH:SALES:columns#c:0") is None
 
         await cache.set("tables:SH:SALES:columns", ["SMALL"])
         assert await cache.get("tables:SH:SALES:columns") == ["SMALL"]
         assert await cache.store.get("d:tables:SH:SALES:columns#c:0") is None
-        assert await cache.store.get("d:tables:SH:SALES:columns#c:1") is None
+
+        oversized_payload = "x" * 100_000
+        await cache.set("tables:SH:SALES:blob", oversized_payload)
+        assert await cache.get("tables:SH:SALES:blob") == oversized_payload
     finally:
         await cache.aclose()
 

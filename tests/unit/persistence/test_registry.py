@@ -4,16 +4,19 @@
 """Unit tests for OracleConnectionSettings and OracleDatabaseRegistry."""
 
 import asyncio
+import gc
+import weakref
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import oracledb
 import pytest
-from sqlspec.adapters.oracledb import OracleAsyncConfig as OracledbAsyncConfig
 from sqlspec.adapters.oracledb import OracleSyncConfig as OracledbSyncConfig
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from vertebra._oracle import AsyncOracleClient, SyncOracleClient
+from vertebra.db.adapters.oracle import AsyncOraclePool, SyncOraclePool
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncConfig as VertebraOracleAsyncConfig,
 )
@@ -250,31 +253,57 @@ def test_wallet_async_support_on_ttc() -> None:
     assert registry.adm_async_config.driver_config.user == "GOE_ADM"
 
 
-def test_seps_wallet_without_credentials_falls_back_to_oracledb_sync_and_async() -> None:
-    """SEPS external-auth wallets without user/password route to OracledbSyncConfig and OracledbAsyncConfig."""
+def test_seps_wallet_without_credentials_routes_to_ttc_sync_and_async(tmp_path: Path) -> None:
+    """SEPS external-auth wallets without user/password route to pure-Rust Vertebra TTC sync and async configs."""
+    wallet_dir = str(tmp_path)
     seps_settings = OracleConnectionSettings(
         dsn="mydb_high",
         transport_dsn="mydb_tp",
         use_wallet=True,
-        wallet_location="/etc/wallet",
+        wallet_location=wallet_dir,
+        wallet_password="wallet-secret",
         thick_mode=False,
     )
+    assert "wallet-secret" not in repr(seps_settings)
     registry = OracleDatabaseRegistry(seps_settings)
-    assert isinstance(registry.adm_config, OracledbSyncConfig)
-    assert isinstance(registry.app_config, OracledbSyncConfig)
-    assert isinstance(registry.adm_async_config, OracledbAsyncConfig)
-    for config in (registry.adm_config, registry.app_config, registry.adm_async_config):
+    assert isinstance(registry.adm_config, VertebraOracleSyncConfig)
+    assert isinstance(registry.app_config, VertebraOracleSyncConfig)
+    assert isinstance(registry.adm_async_config, VertebraOracleAsyncConfig)
+    for config, expected_alias in (
+        (registry.adm_config, "mydb_high"),
+        (registry.app_config, "mydb_tp"),
+        (registry.adm_async_config, "mydb_high"),
+    ):
         params = config.connection_config
         assert params["externalauth"] is True
-        assert params["homogeneous"] is False
-        assert params["wallet_location"] == "/etc/wallet"
-        assert params["config_dir"] == "/etc/wallet"
+        assert params["wallet_location"] == wallet_dir
+        assert params["config_dir"] == wallet_dir
+        assert params["wallet_password"] == "wallet-secret"
+        assert "homogeneous" not in params
+        assert "getmode" not in params
+        assert "increment" not in params
         assert "user" not in params
         assert "password" not in params
+        assert config.driver_config.auth_mode == "external"
+        assert config.driver_config.externalauth is True
+        assert config.driver_config.wallet_path == wallet_dir
+        assert config.driver_config.tns_admin == wallet_dir
+        assert config.driver_config.wallet_password == "wallet-secret"
+        assert config.driver_config.tns_alias == expected_alias
+        client_kwargs = config.driver_config.to_client_kwargs()
+        assert client_kwargs["auth_mode"] == "external"
+        assert client_kwargs["externalauth"] is True
+        assert client_kwargs["user"] is None
+        assert client_kwargs["password"] is None
+        assert client_kwargs["wallet_location"] == wallet_dir
+        assert client_kwargs["tns_admin"] == wallet_dir
+        assert client_kwargs["wallet_password"] == "wallet-secret"
+        assert client_kwargs["dsn"] == expected_alias
 
 
-def test_wallet_pem_file_location_normalizes_to_directory() -> None:
-    """Pointing wallet_location at ewallet.pem normalizes to its containing wallet directory."""
+@pytest.mark.parametrize("filename", ["ewallet.pem", "cwallet.sso", "ewallet.p12"])
+def test_wallet_file_location_normalizes_to_directory(filename: str) -> None:
+    """Pointing wallet_location at ewallet.pem, cwallet.sso, or ewallet.p12 normalizes to its containing directory."""
     pem_settings = OracleConnectionSettings(
         dsn="db:1521/svc",
         transport_dsn="tx:1521/svc",
@@ -283,7 +312,7 @@ def test_wallet_pem_file_location_normalizes_to_directory() -> None:
         app_user="GOE_APP",
         app_password="app-secret",
         use_wallet=True,
-        wallet_location="/etc/wallet/ewallet.pem",
+        wallet_location=f"/etc/wallet/{filename}",
         thick_mode=False,
     )
     registry = OracleDatabaseRegistry(pem_settings)
@@ -291,10 +320,11 @@ def test_wallet_pem_file_location_normalizes_to_directory() -> None:
     assert registry.adm_config.connection_config["wallet_location"] == "/etc/wallet"
     assert registry.adm_config.connection_config["config_dir"] == "/etc/wallet"
     assert registry.adm_config.driver_config.wallet_path == "/etc/wallet"
+    assert registry.adm_config.driver_config.tns_admin == "/etc/wallet"
 
 
 def test_pool_parameters_for_password_authentication(settings: OracleConnectionSettings) -> None:
-    """Admin and application pools configure FORCEGET, ping interval, and distinct credentials."""
+    """TTC pools pass strict Vertebra parameters without oracledb-only getmode, increment, or homogeneous keys."""
     registry = OracleDatabaseRegistry(settings)
     adm = registry.adm_config.connection_config
     assert adm["dsn"] == "db:1521/svc"
@@ -302,15 +332,20 @@ def test_pool_parameters_for_password_authentication(settings: OracleConnectionS
     assert adm["password"] == "adm-secret"
     assert adm["min"] == 0
     assert adm["max"] == POOL_MAX_SESSIONS
-    assert adm["getmode"] == oracledb.POOL_GETMODE_FORCEGET
     assert adm["ping_interval"] == POOL_PING_INTERVAL_SECONDS
+    assert adm["session_callback"] is OracleDatabaseRegistry.initialize_session
+    assert "getmode" not in adm
+    assert "increment" not in adm
+    assert "homogeneous" not in adm
     assert "thick_mode" not in adm
+    assert registry.adm_config.driver_config.session_callback is OracleDatabaseRegistry.initialize_session
+    assert registry.adm_async_config.driver_config.session_callback is OracleDatabaseRegistry.initialize_async_session
     assert registry.app_config.connection_config["dsn"] == "tx:1521/svc"
     assert registry.app_config.connection_config["user"] == "GOE_APP"
 
 
 def test_pool_parameters_for_wallet_and_thick_mode() -> None:
-    """Wallet and Thick mode fall back to sqlspec.adapters.oracledb with externalauth and thick_mode=True."""
+    """Thick mode falls back to sqlspec.adapters.oracledb with oracledb-only pool parameters and thick_mode=True."""
     wallet_settings = OracleConnectionSettings(
         dsn="db:1521/svc",
         transport_dsn="tx:1521/svc",
@@ -323,6 +358,8 @@ def test_pool_parameters_for_wallet_and_thick_mode() -> None:
         params = config.connection_config
         assert params["externalauth"] is True
         assert params["homogeneous"] is False
+        assert params["increment"] == 1
+        assert params["getmode"] == oracledb.POOL_GETMODE_FORCEGET
         assert "user" not in params
         assert "password" not in params
         assert params["thick_mode"] is True
@@ -535,7 +572,7 @@ def test_proxy_ddl_session_with_wallet(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_sync_and_async_client_initialization_tracking_and_aclose_all(
     settings: OracleConnectionSettings,
 ) -> None:
-    """Sync and async client tracking stay isolated across close()/aclose(), and aclose_all closes all pools."""
+    """Sync and async client WeakSet tracking stay isolated across close()/aclose(), GC cleanly, and aclose_all resets."""
     registry = OracleDatabaseRegistry(settings)
     sync_pool = FakeTTCPool()
     async_pool = FakeAsyncPool()
@@ -544,36 +581,27 @@ def test_sync_and_async_client_initialization_tracking_and_aclose_all(
 
     sync_client = SyncOracleClient()
     async_client = AsyncOracleClient()
-    registry._track_client(sync_client, registry._initialized_sync_clients, registry._initialized_sync_native)
-    registry._track_client(async_client, registry._initialized_async_clients, registry._initialized_async_native)
+    assert weakref.ref(sync_client)() is sync_client
+    assert weakref.ref(async_client)() is async_client
+    registry._initialized_sync_clients.add(sync_client)
+    registry._initialized_async_clients.add(async_client)
 
     registry.close()
     assert sync_pool.closed is True
     assert async_pool.closed is False
-    assert (
-        registry._is_client_tracked(sync_client, registry._initialized_sync_clients, registry._initialized_sync_native)
-        is False
-    )
-    assert (
-        registry._is_client_tracked(
-            async_client, registry._initialized_async_clients, registry._initialized_async_native
-        )
-        is True
-    )
+    assert sync_client not in registry._initialized_sync_clients
+    assert async_client in registry._initialized_async_clients
 
-    registry._track_client(sync_client, registry._initialized_sync_clients, registry._initialized_sync_native)
+    registry._initialized_sync_clients.add(sync_client)
     asyncio.run(registry.aclose())
     assert async_pool.closed is True
-    assert (
-        registry._is_client_tracked(sync_client, registry._initialized_sync_clients, registry._initialized_sync_native)
-        is True
-    )
-    assert (
-        registry._is_client_tracked(
-            async_client, registry._initialized_async_clients, registry._initialized_async_native
-        )
-        is False
-    )
+    assert sync_client in registry._initialized_sync_clients
+    assert async_client not in registry._initialized_async_clients
+
+    del sync_client, async_client
+    gc.collect()
+    assert len(registry._initialized_sync_clients) == 0
+    assert len(registry._initialized_async_clients) == 0
 
     opts = build_mock_options(FAKE_ORACLE_ENV)
     cached = OracleDatabaseRegistry.for_options(opts)
@@ -588,8 +616,104 @@ def test_sync_and_async_client_initialization_tracking_and_aclose_all(
     assert OracleDatabaseRegistry.for_options(opts) is not cached
 
 
-def test_connect_user_routes_ttc_and_thick_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """connect_user opens a standalone TTC client in default mode and oracledb.connect in Thick mode."""
+def test_native_pool_session_callback_runs_once_per_created_client(settings: OracleConnectionSettings) -> None:
+    """Native SyncOraclePool and AsyncOraclePool invoke session_callback once on newly created sessions only."""
+    registry = OracleDatabaseRegistry(settings)
+
+    class _NativeSyncPool:
+        def __init__(self) -> None:
+            self.client = FakeTTCConnection()
+            self.client.was_created = True
+            self.client.requested_tag = None
+            self.client.tag_matched = False
+            self.client.connection_tag = None
+
+        def acquire(self, **kwargs: Any) -> FakeTTCConnection:
+            del kwargs
+            return self.client
+
+        def release(self, client: FakeTTCConnection, **kwargs: Any) -> None:
+            del kwargs
+            client.was_created = False
+
+        def close(self) -> None:
+            pass
+
+    native_adm = _NativeSyncPool()
+    registry.adm_config.connection_instance = SyncOraclePool(registry.adm_config.driver_config, native_pool=native_adm)
+    with registry.adm_session(action="first"):
+        pass
+    with registry.adm_session(action="second"):
+        pass
+    leased = registry.lease("adm", action="third")
+    registry.release("adm", leased)
+    assert native_adm.client.executed_sql == ['ALTER SESSION SET TRACEFILE_IDENTIFIER = "GOE"']
+
+    native_app = _NativeSyncPool()
+    registry.app_config.connection_instance = SyncOraclePool(registry.app_config.driver_config, native_pool=native_app)
+    with registry.app_transport_session("GOE", "tx1"):
+        pass
+    with registry.app_transport_session("GOE", "tx2"):
+        pass
+    assert native_app.client.executed_sql == ['ALTER SESSION SET TRACEFILE_IDENTIFIER = "GOE"']
+
+    class _AsyncCursor:
+        def __init__(self, log: list[str]) -> None:
+            self._log = log
+
+        async def execute(self, sql: str) -> None:
+            self._log.append(sql)
+
+        async def close(self) -> None:
+            pass
+
+    class _AsyncClient:
+        def __init__(self) -> None:
+            self.executed_sql: list[str] = []
+            self.was_created = True
+            self.requested_tag = None
+            self.tag_matched = False
+            self.connection_tag = None
+            self.closed = False
+
+        def cursor(self) -> _AsyncCursor:
+            return _AsyncCursor(self.executed_sql)
+
+        def set_session_attrs(self, **kwargs: Any) -> None:
+            del kwargs
+
+    class _NativeAsyncPool:
+        def __init__(self) -> None:
+            self.client = _AsyncClient()
+
+        async def acquire(self, **kwargs: Any) -> _AsyncClient:
+            del kwargs
+            return self.client
+
+        async def release(self, client: _AsyncClient, **kwargs: Any) -> None:
+            del kwargs
+            client.was_created = False
+
+        async def close(self) -> None:
+            pass
+
+    native_async = _NativeAsyncPool()
+    registry.adm_async_config.connection_instance = AsyncOraclePool(
+        registry.adm_async_config.driver_config, native_pool=native_async
+    )
+
+    async def exercise_async() -> None:
+        async with registry.adm_async_session(action="a1"):
+            pass
+        async with registry.adm_async_session(action="a2"):
+            pass
+
+    asyncio.run(exercise_async())
+    assert native_async.client.executed_sql == ['ALTER SESSION SET TRACEFILE_IDENTIFIER = "GOE"']
+
+
+def test_connect_user_routes_ttc_and_thick_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """connect_user opens a standalone password-auth TTC client (even on SEPS registries) and oracledb in Thick mode."""
     connected_kwargs: list[dict[str, Any]] = []
     created_ttc = FakeTTCConnection()
     created_ttc.connect = MagicMock()
@@ -599,18 +723,20 @@ def test_connect_user_routes_ttc_and_thick_mode(monkeypatch: pytest.MonkeyPatch)
         return created_ttc
 
     monkeypatch.setattr(registry_module, "SyncOracleClient", fake_ttc_client)
-    thin_settings = OracleConnectionSettings(
+    seps_settings = OracleConnectionSettings(
         dsn="db:1521/svc",
         transport_dsn="tx:1521/svc",
-        adm_user="GOE_ADM",
-        adm_password="adm-secret",
+        use_wallet=True,
+        wallet_location=str(tmp_path),
         thick_mode=False,
     )
-    thin_reg = OracleDatabaseRegistry(thin_settings)
-    client = thin_reg.connect_user("TEST_USR", "test-pw", action="CreateTest")
+    seps_reg = OracleDatabaseRegistry(seps_settings)
+    client = seps_reg.connect_user("TEST_USR", "test-pw", action="CreateTest")
     assert client is created_ttc
     assert connected_kwargs[0]["user"] == "TEST_USR"
     assert connected_kwargs[0]["password"] == "test-pw"
+    assert connected_kwargs[0]["auth_mode"] == "password"
+    assert connected_kwargs[0]["externalauth"] is False
     created_ttc.connect.assert_called_once_with()
     assert created_ttc.session_attrs["module"] == "GOE"
     assert created_ttc.session_attrs["action"] == "CreateTest"

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import oracledb as cxo
 import pytest
+from vertebra._oracle import OracleOutBindVar, SyncOracleClient
 
 from goe.offload.frontend_api import FrontendApiException, QueryParameter
 from goe.offload.frontend_cache import FrontendCatalogCache
@@ -277,7 +278,7 @@ def test_oracle_frontend_api_ttc_lease_uses_set_session_attrs() -> None:
 
 
 class _StrictTTCCursor:
-    """Test double mirroring SyncOracleCursor without rowfactory, prepare, callfunc, or callproc."""
+    """Test double mirroring vertebra 0.9.0 SyncOracleCursor with callfunc, callproc, var, and rowfactory."""
 
     def __init__(
         self,
@@ -285,22 +286,24 @@ class _StrictTTCCursor:
         description: list[tuple[Any, ...]] | None = None,
         rows: list[tuple[Any, ...]] | None = None,
         out_binds: dict[str, Any] | None = None,
+        callfunc_result: Any = None,
+        callproc_out_values: list[Any] | None = None,
         fail_on_execute: BaseException | None = None,
     ) -> None:
         self.description = description
         self._rows = list(rows or [])
         self._out_binds_template = out_binds
+        self._callfunc_result = callfunc_result
+        self._callproc_out_values = list(callproc_out_values or [])
         self._fail_on_execute = fail_on_execute
+        self.rowfactory: Any = None
         self.out_binds: dict[str, Any] | None = None
         self.executed: list[tuple[str, Any, Any]] = []
         self.executemany_calls: list[tuple[str, list[Any]]] = []
+        self.callfunc_calls: list[tuple[str, Any, list[Any] | None]] = []
+        self.callproc_calls: list[tuple[str, list[Any] | None]] = []
+        self.var_calls: list[Any] = []
         self.closed = False
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name == "rowfactory":
-            msg = "SyncOracleCursor does not support rowfactory"
-            raise AttributeError(msg)
-        super().__setattr__(name, value)
 
     def execute(self, sql: str, params: Any = None, *, out_binds: Any = None) -> "_StrictTTCCursor":
         self.executed.append((sql, params, out_binds))
@@ -313,6 +316,36 @@ class _StrictTTCCursor:
     def executemany(self, sql: str, seq_of_params: list[Any]) -> "_StrictTTCCursor":
         self.executemany_calls.append((sql, list(seq_of_params)))
         return self
+
+    def var(self, type_code: Any, size: int = 0, arraysize: int = 1, outconverter: Any = None) -> OracleOutBindVar:
+        self.var_calls.append(type_code)
+        return OracleOutBindVar(type_code, size=size, arraysize=arraysize, outconverter=outconverter)
+
+    def callfunc(
+        self,
+        name: str,
+        return_type: Any,
+        parameters: list[Any] | None = None,
+        keyword_parameters: dict[str, Any] | None = None,
+    ) -> Any:
+        del keyword_parameters
+        self.callfunc_calls.append((name, return_type, list(parameters) if parameters is not None else None))
+        return self._callfunc_result
+
+    def callproc(
+        self,
+        name: str,
+        parameters: list[Any] | None = None,
+        keyword_parameters: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        del keyword_parameters
+        params_list = list(parameters) if parameters is not None else []
+        self.callproc_calls.append((name, list(parameters) if parameters is not None else None))
+        out_iter = iter(self._callproc_out_values)
+        for param in params_list:
+            if isinstance(param, OracleOutBindVar):
+                param.setvalue(0, next(out_iter, None))
+        return params_list
 
     def fetchall(self) -> list[tuple[Any, ...]]:
         return list(self._rows)
@@ -346,7 +379,7 @@ class _StrictTTCClient:
 
 
 def test_ttc_query_as_dict_maps_rows_without_rowfactory() -> None:
-    """Verify as_dict=True maps fetchall and fetchone rows via _cursor_row_to_dict on TTC cursors."""
+    """Verify as_dict=True maps fetchall and fetchone rows via _cursor_row_to_dict without mutating rowfactory."""
     cursor = _StrictTTCCursor(
         description=[("ID", None, None, None, None, None, None), ("NAME", None, None, None, None, None, None)],
         rows=[(1, "alpha"), (2, "beta")],
@@ -365,11 +398,24 @@ def test_ttc_query_as_dict_maps_rows_without_rowfactory() -> None:
     one_row = api.execute_query_fetch_one("SELECT id, name FROM sh.sales WHERE id = 1", as_dict=True)
     assert all_rows == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
     assert one_row == {"id": 1, "name": "alpha"}
+    assert cursor.rowfactory is None
     assert cursor.closed is True
 
     empty_cursor = _StrictTTCCursor(description=[("ID", None, None, None, None, None, None)], rows=[])
     api._db_conn = _StrictTTCClient(empty_cursor)
     assert api.execute_query_fetch_one("SELECT id FROM sh.sales WHERE 1 = 0", as_dict=True) is None
+
+
+def test_native_sync_oracle_cursor_exposes_callfunc_callproc_and_rowfactory() -> None:
+    """Verify vertebra 0.9.0 SyncOracleCursor natively exposes callfunc, callproc, rowfactory, and var."""
+    native_cursor = SyncOracleClient().cursor()
+    assert callable(native_cursor.callfunc)
+    assert callable(native_cursor.callproc)
+    assert callable(native_cursor.var)
+    assert native_cursor.rowfactory is None
+    native_cursor.rowfactory = lambda *vals: vals
+    assert callable(native_cursor.rowfactory)
+    native_cursor.rowfactory = None
 
 
 def test_ttc_executemany_passes_sql_without_prepare() -> None:
@@ -400,8 +446,8 @@ def test_ttc_executemany_passes_sql_without_prepare() -> None:
 
 
 def test_ttc_plsql_function_low_high_dates_ddl_and_type_object() -> None:
-    """Verify TTC anonymous PL/SQL out_binds for execute_function, low/high dates, _get_ddl, and gettype error."""
-    fn_cursor = _StrictTTCCursor(out_binds={"ret_val": "23.0.0"})
+    """Verify native callfunc/callproc for execute_function and low/high dates, out_binds for _get_ddl, and gettype."""
+    fn_cursor = _StrictTTCCursor(callfunc_result="23.0.0")
     fn_client = _StrictTTCClient(fn_cursor)
     api = OracleFrontendApi(
         _dummy_options(),
@@ -415,30 +461,35 @@ def test_ttc_plsql_function_low_high_dates_ddl_and_type_object() -> None:
     version = api.execute_function("offload.get_init_param", return_type=str, arg_list=["compatible"], commit=True)
     assert version == "23.0.0"
     assert fn_client.commits == 1
-    fn_sql, fn_binds, fn_out = fn_cursor.executed[0]
-    assert fn_sql == "BEGIN :ret_val := offload.get_init_param(:arg_0); END;"
-    assert fn_binds == {"arg_0": "compatible"}
-    assert fn_out == {"ret_val": "VARCHAR2"}
+    assert fn_cursor.callfunc_calls == [("offload.get_init_param", "VARCHAR2", ["compatible"])]
+
+    no_arg_cursor = _StrictTTCCursor(callfunc_result=125)
+    api._db_conn = _StrictTTCClient(no_arg_cursor)
+    assert api.execute_function("DBMS_UTILITY.GET_CPU_TIME", return_type=cxo.DB_TYPE_NUMBER) == 125
+    assert no_arg_cursor.callfunc_calls == [("DBMS_UTILITY.GET_CPU_TIME", "NUMBER", None)]
 
     proc_cursor = _StrictTTCCursor()
     api._db_conn = _StrictTTCClient(proc_cursor)
     assert api.execute_function("offload.noop_proc", arg_list=["x"]) is None
-    assert proc_cursor.executed[0] == ("BEGIN offload.noop_proc(:arg_0); END;", {"arg_0": "x"}, None)
+    assert proc_cursor.callproc_calls == [("offload.noop_proc", ["x"])]
 
     with pytest.raises(FrontendApiException, match="not supported on TTC"):
         api.execute_function("offload.obj_fn", return_type=cxo.DB_TYPE_OBJECT, return_type_name="MY_OBJ")
 
     low_dt = datetime(2025, 1, 1, 0, 0, 0)
     high_dt = datetime(2025, 12, 31, 0, 0, 0)
-    date_cursor = _StrictTTCCursor(out_binds={"low_date": low_dt, "high_date": high_dt})
+    date_cursor = _StrictTTCCursor(callproc_out_values=[low_dt, high_dt])
     api._db_conn = _StrictTTCClient(date_cursor)
     low_val, high_val = api.oracle_get_column_low_high_dates("SH", "SALES", "TIME_ID")
     assert low_val == np.datetime64(low_dt)
     assert high_val == np.datetime64(high_dt)
-    date_sql, date_binds, date_out = date_cursor.executed[0]
-    assert "offload.get_column_low_high_dates" in date_sql
-    assert date_binds == {"owner": "SH", "table_name": "SALES", "column_name": "TIME_ID"}
-    assert date_out == {"low_date": "DATE", "high_date": "DATE"}
+    assert date_cursor.var_calls == ["DATE", "DATE"]
+    proc_name, proc_args = date_cursor.callproc_calls[0]
+    assert proc_name == "offload.get_column_low_high_dates"
+    assert proc_args is not None
+    assert proc_args[:3] == ["SH", "SALES", "TIME_ID"]
+    assert isinstance(proc_args[3], OracleOutBindVar)
+    assert isinstance(proc_args[4], OracleOutBindVar)
 
     ddl_cursor = _StrictTTCCursor(out_binds={"ddl": "CREATE TABLE sh.sales (id NUMBER)\n"})
     api._db_conn = _StrictTTCClient(ddl_cursor)

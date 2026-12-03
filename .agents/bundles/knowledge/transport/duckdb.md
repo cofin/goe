@@ -46,7 +46,7 @@ sources:
 ## Key Modules (`src/goe/offload/transport/duckdb/`)
 
 - **`engine.py` (`src/goe/offload/transport/duckdb/engine.py`)**:
-  - Imports `SyncDuckDBClient` and `SyncDuckDBCursor` from `vertebra._duckdb`, aliases `vertebra.db.DatabaseError` as `DuckDBClientError`, and uses `DuckDBConfig`, `DuckDBCore`, and `DuckDBSecretConfig` from `vertebra.db.adapters.duckdb` alongside `SyncGcsBearerSecretProvider` from `vertebra.storage`.
+  - Imports `SyncDuckDBClient`, `SyncDuckDBCursor`, and `DatabaseError` (aliased as `DuckDBClientError`) directly from `vertebra._duckdb`, and uses `DuckDBConfig`, `DuckDBCore`, and `DuckDBSecretConfig` from `vertebra.db.adapters.duckdb` alongside `SyncGcsBearerSecretProvider` from `vertebra.storage`.
   - `DuckDBSessionConfig(FrozenBaseStruct, frozen=True, kw_only=True)`: Computes `effective_memory_limit()` clamped to 75% of `CgroupQuota.detect()` (256 MiB floor) and `effective_threads()` clamped to container CPUs, targeting `:memory:goe_<execution_key>` with `preserve_insertion_order=false`, `parquet_metadata_cache=true`, `temp_directory="/tmp/goe_duckdb"`, and `max_temp_directory_size="90%"`.
   - `DuckDBEngine`: Opens one shared `SyncDuckDBClient` configured via `DuckDBConfig` (`pool_max_size = max(8, parallelism + 2)`), loads `parquet`, loads or installs `httpfs` only when `cloud_secret` is supplied, optionally loads `cofin/duckdb-oracle` (`load_oracle_extension`), and registers `CREATE OR REPLACE TEMPORARY SECRET` statements via `configure_cloud_secret()`.
   - `DuckDBEngine.cursor()`: Probes `DuckDBCore.probe_provider_needs_refresh` and `DuckDBCore.probe_provider_generation` under `_secret_lock` to rotate expiring GCS bearer tokens in place before yielding a `SyncDuckDBCursor`.

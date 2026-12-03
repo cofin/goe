@@ -8,7 +8,7 @@ Prepare the following before building the image:
 
 - Install the GOE repository into the source Oracle database at the same GOE version, including the `GOE_QUEUE_*` durable queue tables (`create_offload_repo_24.sql`).
 - Prepare and test your `offload.env` configuration file. Set `OFFLOAD_LOGDIR` to a Google Cloud Storage URI so container logs persist after execution.
-- Build a `goe_framework-<version>-py3-none-any.whl` wheel with `uv build --wheel --clear` or download one from the matching GitHub Release. Installing the wheel pulls `vertebra-core>=0.8.0` companion wheels (Oracle TTC, BigQuery, DuckDB 2.0, multicloud storage, and `vtb`) without compiling native code.
+- Build a `goe_framework-<version>-py3-none-any.whl` wheel with `uv build --wheel --clear` or download one from the matching GitHub Release. Installing the wheel pulls `vertebra-core>=0.9.0` companion wheels (Oracle TTC, BigQuery, DuckDB 2.0, multicloud storage, and `vtb`) without compiling native code.
 
 ## Helper Variables
 

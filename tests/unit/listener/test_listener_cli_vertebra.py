@@ -125,13 +125,13 @@ def test_listener_commands_abort_when_runtime_verification_fails(
 ) -> None:
     """Verify ListenerRuntimeError prevents os.execvpe and terminates the CLI with a non-zero exit code."""
     report = ListenerRuntimeReport(
-        vertebra_version="0.7.0",
+        vertebra_version="0.8.0",
         passed=False,
         binary_path=None,
         criteria=(
             RuntimeCriterionResult(
                 criterion_id="vertebra_version",
-                title="vertebra-core>=0.8.0",
+                title="vertebra-core>=0.9.0",
                 passed=False,
                 detail="too old",
             ),

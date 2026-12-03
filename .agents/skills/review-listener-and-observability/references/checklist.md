@@ -18,7 +18,7 @@ Durable jobs persist exclusively in schema-qualified Oracle tables (`GOE_QUEUE_J
 
 ## `LST-05`: Native `Vertebra` DI, `runtime.py` Readiness & MCP Stdio Contract
 
-`verify_listener_runtime`, `build_server_launch_command`, and `build_worker_launch_command` (`src/goe/listener/runtime.py`) check `vertebra-core>=0.8.0`, `vertebra._vertebra`, bundled `vertebra-server` / `vtb`, and `vertebra.supervisor.run_supervisor` before launching `vtb run goe.listener.app:create_app`. Unit tests override dependencies through `create_app(dependencies={...})` with Vertebra `Provider` / `Provider.value(...)` bindings (using `ListenerCache(cache_url="memory://")` and `make_fake_oracle_job_store()` or patching `goe.listener.app._default_job_store`), never importing retired web or MCP frameworks. Stdio MCP contract tests exercise `vertebra.agent.mcp.run_stdio_server` with async byte-line iterators and `AgentContext`.
+`verify_listener_runtime`, `build_server_launch_command`, and `build_worker_launch_command` (`src/goe/listener/runtime.py`) check `vertebra-core>=0.9.0`, `vertebra._vertebra`, bundled `vertebra-server` / `vtb`, and `vertebra.supervisor.run_supervisor` before launching `vtb run goe.listener.app:create_app`. Unit tests override dependencies through `create_app(dependencies={...})` with Vertebra `Provider` / `Provider.value(...)` bindings (using `ListenerCache(cache_url="memory://")` and `make_fake_oracle_job_store()` or patching `goe.listener.app._default_job_store`), never importing retired web or MCP frameworks. Stdio MCP contract tests exercise `vertebra.agent.mcp.run_stdio_server` with async byte-line iterators and `AgentContext`.
 
 ## `LST-06`: Zero-Overhead Default `ObservabilityRuntime`, `ListenerTelemetryPlugin` & Context Propagation
 

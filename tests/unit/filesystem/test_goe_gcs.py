@@ -60,6 +60,7 @@ def test_gcs_storage_service_uses_resolved_auth_options_and_token_cache() -> Non
     assert gcs_cfg.application_credentials == "/etc/gcp/adc.json"
     assert gcs_cfg.target_service_account == "sa@job-project.iam.gserviceaccount.com"
     assert gcs_cfg.quota_project_id == "quota-project"
+    assert gcs_cfg.kms_key_name is None
     assert bound_cache is fake_cache
 
 
@@ -94,12 +95,21 @@ def test_dfs_factory_forwards_config_to_gcp_token_cache_builder() -> None:
     config = build_mock_options(FAKE_ORACLE_BQ_ENV)
     fake_cache = make_token_cache()
     mem_store = SyncObjectStore("memory://")
+    captured_cfgs: list[GCSConfig] = []
+
+    def capture_from_config(cfg: GCSConfig, *, token_cache: SyncGcpTokenCache | None = None) -> SyncObjectStore:
+        _ = token_cache
+        captured_cfgs.append(cfg)
+        return mem_store
+
     with (
         mock.patch.object(storage_service, "build_gcp_auth_options", return_value={"allow_ambient_adc": "true"}),
         mock.patch.object(storage_service, "build_gcp_token_cache", return_value=fake_cache) as build_cache,
-        mock.patch.object(storage_service.SyncObjectStore, "from_config", return_value=mem_store),
+        mock.patch.object(storage_service.SyncObjectStore, "from_config", side_effect=capture_from_config),
     ):
         dfs = get_dfs_from_options(config, OffloadMessages(), dry_run=True)
 
     assert isinstance(dfs, CloudStorageDfsAdapter)
     build_cache.assert_called_once_with(config)
+    assert len(captured_cfgs) == 1
+    assert captured_cfgs[0].kms_key_name == "projects/kms-project/locations/US/keyRings/ring-name/cryptoKeys/key-name"

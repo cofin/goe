@@ -13,6 +13,7 @@ import pytest
 from vertebra import Vertebra
 from vertebra.cli.dev import dev as vtb_dev_cmd
 from vertebra.cli.run import run as vtb_run_cmd
+from vertebra.supervisor._supervisor import resolve_shutdown_timeout_ms
 from vertebra.utils.module_loader import import_app
 
 import goe.listener.runtime as runtime_module
@@ -42,7 +43,7 @@ def test_legacy_vertebra_gate_module_is_removed() -> None:
 
 
 def test_verify_listener_runtime_installed_environment_passes() -> None:
-    """Verify verify_listener_runtime succeeds against the installed vertebra-core>=0.8.0 runtime."""
+    """Verify verify_listener_runtime succeeds against the installed vertebra-core>=0.9.0 runtime."""
     report = verify_listener_runtime(require_passed=True)
 
     assert isinstance(report, ListenerRuntimeReport)
@@ -71,14 +72,14 @@ def test_verify_listener_runtime_injected_metadata_and_binary_passes(tmp_path: P
 
     report = verify_listener_runtime(
         require_passed=True,
-        vertebra_version="0.8.2",
+        vertebra_version="0.9.2",
         native_module=fake_native,
         package_root=pkg_root,
         supervisor_module=fake_supervisor,
     )
 
     assert report.passed is True
-    assert report.vertebra_version == "0.8.2"
+    assert report.vertebra_version == "0.9.2"
     assert report.binary_path == str(server_bin.resolve())
     assert report.failed_ids() == ()
 
@@ -100,21 +101,23 @@ def test_verify_listener_runtime_honors_vertebra_server_binary_env(
 @pytest.mark.parametrize(
     ("version", "expected_passed"),
     [
-        ("0.8.0", True),
-        ("0.8.1", True),
-        ("0.8.0.post1", True),
         ("0.9.0", True),
+        ("0.9.1", True),
+        ("0.9.0.post1", True),
+        ("0.10.0", True),
         ("1.0.0", True),
+        ("0.8.9", False),
+        ("0.8.0", False),
         ("0.7.9", False),
         ("0.2.0", False),
-        ("0.8.0rc1", False),
-        ("0.8.0.dev1", False),
+        ("0.9.0rc1", False),
+        ("0.9.0.dev1", False),
         ("invalid-version", False),
         (None, False),
     ],
 )
 def test_verify_listener_runtime_version_threshold(version: str | None, expected_passed: bool) -> None:
-    """Verify vertebra-core>=0.8.0 version comparison rejects pre-0.8.0, pre-release, and missing metadata."""
+    """Verify vertebra-core>=0.9.0 version comparison rejects pre-0.9.0, pre-release, and missing metadata."""
     report = verify_listener_runtime(require_passed=False, vertebra_version=version)
     assert report.passed is expected_passed
     if expected_passed:
@@ -126,10 +129,10 @@ def test_verify_listener_runtime_version_threshold(version: str | None, expected
 @pytest.mark.parametrize(
     ("vertebra_version", "create_binary", "native_ok", "supervisor_ok", "expected_failed_id"),
     [
-        ("0.7.9", True, True, True, "vertebra_version"),
-        ("0.8.0", False, True, True, "server_binary"),
-        ("0.8.0", True, False, True, "native_extension"),
-        ("0.8.0", True, True, False, "supervisor"),
+        ("0.8.0", True, True, True, "vertebra_version"),
+        ("0.9.0", False, True, True, "server_binary"),
+        ("0.9.0", True, False, True, "native_extension"),
+        ("0.9.0", True, True, False, "supervisor"),
     ],
 )
 def test_verify_listener_runtime_failures_raise_or_report(
@@ -189,7 +192,7 @@ def test_verify_listener_runtime_falls_back_to_vtb_executable(tmp_path: Path) ->
 
     report = verify_listener_runtime(
         require_passed=True,
-        vertebra_version="0.8.0",
+        vertebra_version="0.9.0",
         native_module=SimpleNamespace(),
         package_root=empty_pkg,
         vtb_executable=vtb_bin,
@@ -236,10 +239,9 @@ def test_build_server_launch_command_worker_modes(
         "shm",
         "--drain-timeout",
         "30000",
-        "--shutdown-timeout",
-        "35000",
         expected_worker_flag,
     ]
+    assert "--shutdown-timeout" not in cmd
     assert "--interface" not in cmd
     assert "asgi" not in cmd
     assert "--asgi" not in cmd
@@ -252,8 +254,38 @@ def test_build_server_launch_command_worker_modes(
     assert ctx.params["threads"] == 2
     assert ctx.params["topology"] == "shm"
     assert ctx.params["drain_timeout"] == 30000
-    assert ctx.params["shutdown_timeout"] == 35000
+    assert ctx.params["shutdown_timeout"] is None
+    assert resolve_shutdown_timeout_ms(ctx.params["drain_timeout"], ctx.params["shutdown_timeout"]) == 35000
     assert ctx.params["with_workers"] is with_workers
+
+
+@pytest.mark.parametrize(
+    ("drain_timeout", "shutdown_timeout", "expected_shutdown_ms"),
+    [
+        (30, 60, 60000),
+        (30, 30, 30000),
+        (30, 10, 30000),
+    ],
+)
+def test_build_server_launch_command_explicit_shutdown_timeout(
+    drain_timeout: int,
+    shutdown_timeout: int,
+    expected_shutdown_ms: int,
+) -> None:
+    """Verify explicit shutdown_timeout emits a valid --shutdown-timeout flag >= drain_timeout."""
+    cmd = build_server_launch_command(
+        host="127.0.0.1",
+        port=8000,
+        workers=2,
+        drain_timeout=drain_timeout,
+        shutdown_timeout=shutdown_timeout,
+    )
+    ctx = vtb_run_cmd.make_context("run", list(cmd[2:]))
+    assert ctx.params["drain_timeout"] == drain_timeout * 1000
+    assert ctx.params["shutdown_timeout"] == expected_shutdown_ms
+    assert (
+        resolve_shutdown_timeout_ms(ctx.params["drain_timeout"], ctx.params["shutdown_timeout"]) == expected_shutdown_ms
+    )
 
 
 def test_build_server_launch_command_tls_and_zpages(tmp_path: Path) -> None:
@@ -293,8 +325,6 @@ def test_build_server_launch_command_tls_and_zpages(tmp_path: Path) -> None:
         "embedded",
         "--drain-timeout",
         "15000",
-        "--shutdown-timeout",
-        "20000",
         "--no-workers",
         "--tls-cert",
         str(cert_file),
@@ -307,7 +337,8 @@ def test_build_server_launch_command_tls_and_zpages(tmp_path: Path) -> None:
     assert ctx.params["tls_key"] == str(key_file)
     assert ctx.params["zpages"] is True
     assert ctx.params["drain_timeout"] == 15000
-    assert ctx.params["shutdown_timeout"] == 20000
+    assert ctx.params["shutdown_timeout"] is None
+    assert resolve_shutdown_timeout_ms(ctx.params["drain_timeout"], ctx.params["shutdown_timeout"]) == 30000
 
 
 @pytest.mark.parametrize(

@@ -32,8 +32,6 @@ _DEFAULT_CACHE_URL = "shm://goe-listener-cache"
 _CACHE_KEY_PREFIX = "goe:listener:"
 _DATA_PREFIX = "d:"
 _GEN_PREFIX = "g:"
-_CHUNK_HEADER_PREFIX = b"\x00GOECHUNK:"
-_SHM_CHUNK_BYTES = 768
 _TRUSTED_STRUCT_MODULE_PREFIX = "goe."
 
 
@@ -56,6 +54,8 @@ class ListenerCache:
         *,
         cache_url: str | None = None,
         store: AsyncCacheStore | None = None,
+        max_value_bytes: int | None = None,
+        arena_bytes: int | None = None,
     ) -> None:
         """Initialize ListenerCache over an existing AsyncCacheStore or resolved backend URL.
 
@@ -65,9 +65,14 @@ class ListenerCache:
             cache_url: Explicit cache URL (``shm://``, ``memory://``, ``valkey://``, ``redis://``).
                 Defaults to ``OFFLOAD_LISTENER_CACHE_URL`` or ``settings.cache_url``.
             store: Optional externally managed ``AsyncCacheStore`` to share across instances.
+            max_value_bytes: Optional ``shm://`` maximum entry payload size in bytes (default 64 KiB,
+                up to 4 MiB in ``vertebra>=0.9.0``).
+            arena_bytes: Optional ``shm://`` overflow ring arena size in bytes (default 4 MiB).
         """
         self._max_entries = max(1, max_entries)
         self._default_ttl_seconds = float(default_ttl_seconds)
+        self._max_value_bytes = max_value_bytes
+        self._arena_bytes = arena_bytes
         self._inflight: dict[str, asyncio.Future[Any]] = {}
         self._inflight_lock = asyncio.Lock()
         self._sync_store_lock = threading.Lock()
@@ -81,6 +86,8 @@ class ListenerCache:
             self._store, self._sync_store, self._cache_url = _build_backing_stores(
                 resolved_url,
                 capacity=self._max_entries,
+                max_value_bytes=max_value_bytes,
+                arena_bytes=arena_bytes,
             )
             self._owns_store = True
 
@@ -223,56 +230,16 @@ class ListenerCache:
         return generations
 
     async def _read_raw(self, key: str) -> bytes | None:
-        """Read raw JSON envelope bytes for key, reassembling SHM chunks when present."""
-        data_key = f"{_DATA_PREFIX}{key}"
-        raw = await self._store.get(data_key)
-        if raw is None:
-            return None
-        if not raw.startswith(_CHUNK_HEADER_PREFIX):
-            return raw
-        chunk_count = _parse_chunk_count(raw)
-        if chunk_count <= 0:
-            return None
-        chunk_keys = [f"{data_key}#c:{idx}" for idx in range(chunk_count)]
-        chunks_map = await self._store.get_many(chunk_keys)
-        parts: list[bytes] = []
-        for chunk_key in chunk_keys:
-            part = chunks_map.get(chunk_key)
-            if part is None:
-                return None
-            parts.append(part)
-        return b"".join(parts)
+        """Read raw JSON envelope bytes for key directly from the backing cache store."""
+        return await self._store.get(f"{_DATA_PREFIX}{key}")
 
     async def _write_raw(self, key: str, payload: bytes, *, ttl: float) -> None:
-        """Write raw JSON envelope bytes for key, chunking large payloads and cleaning stale SHM chunks."""
-        data_key = f"{_DATA_PREFIX}{key}"
-        if self._store.scheme == "shm":
-            if len(payload) > _SHM_CHUNK_BYTES:
-                prev_raw = await self._store.get(data_key)
-                prev_count = (
-                    _parse_chunk_count(prev_raw)
-                    if prev_raw is not None and prev_raw.startswith(_CHUNK_HEADER_PREFIX)
-                    else 0
-                )
-                chunks = [payload[i : i + _SHM_CHUNK_BYTES] for i in range(0, len(payload), _SHM_CHUNK_BYTES)]
-                for idx, chunk in enumerate(chunks):
-                    await self._store.set(f"{data_key}#c:{idx}", chunk, ttl=ttl)
-                header = _CHUNK_HEADER_PREFIX + f"{len(chunks)}:{len(payload)}".encode("ascii")
-                await self._store.set(data_key, header, ttl=ttl)
-                for stale_idx in range(len(chunks), prev_count):
-                    await self._store.delete(f"{data_key}#c:{stale_idx}")
-                return
-            await self._store.set(data_key, payload, ttl=ttl)
-            await self._store.delete_prefix(f"{data_key}#c:")
-            return
-        await self._store.set(data_key, payload, ttl=ttl)
+        """Write raw JSON envelope bytes for key using native store storage and SHM overflow arena."""
+        await self._store.set(f"{_DATA_PREFIX}{key}", payload, ttl=ttl)
 
     async def _delete_data_key(self, key: str) -> None:
-        """Remove the stored data entry and any associated SHM chunks for key."""
-        data_key = f"{_DATA_PREFIX}{key}"
-        await self._store.delete(data_key)
-        if self._store.scheme == "shm":
-            await self._store.delete_prefix(f"{data_key}#c:")
+        """Remove the stored data entry for key."""
+        await self._store.delete(f"{_DATA_PREFIX}{key}")
 
     def _get_or_open_sync_store(self) -> SyncCacheStore | None:
         """Return a shared or lazily opened SyncCacheStore for synchronous worker invalidations."""
@@ -287,6 +254,8 @@ class ListenerCache:
                     capacity=self._max_entries,
                     default_ttl=None,
                     key_prefix=_CACHE_KEY_PREFIX,
+                    max_value_bytes=self._max_value_bytes,
+                    arena_bytes=self._arena_bytes,
                 )
             return self._sync_store
 
@@ -342,6 +311,8 @@ def _build_backing_stores(
     url: str,
     *,
     capacity: int,
+    max_value_bytes: int | None = None,
+    arena_bytes: int | None = None,
 ) -> tuple[AsyncCacheStore, SyncCacheStore | None, str]:
     """Construct AsyncCacheStore and paired SyncCacheStore with POSIX SHM to memory:// fallback."""
     lower_url = url.lower()
@@ -350,7 +321,12 @@ def _build_backing_stores(
             logger.warning("POSIX shared memory is unavailable on %s; falling back to memory://", os.name)
             return _build_local_pair("memory://", capacity=capacity)
         try:
-            return _build_local_pair(url, capacity=capacity)
+            return _build_local_pair(
+                url,
+                capacity=capacity,
+                max_value_bytes=max_value_bytes,
+                arena_bytes=arena_bytes,
+            )
         except (OSError, RuntimeError, ImportError) as exc:
             logger.warning("Failed to open shared-memory cache %s (%s); falling back to memory://", url, exc)
             return _build_local_pair("memory://", capacity=capacity)
@@ -367,13 +343,21 @@ def _build_backing_stores(
     return async_store, None, url
 
 
-def _build_local_pair(url: str, *, capacity: int) -> tuple[AsyncCacheStore, SyncCacheStore, str]:
+def _build_local_pair(
+    url: str,
+    *,
+    capacity: int,
+    max_value_bytes: int | None = None,
+    arena_bytes: int | None = None,
+) -> tuple[AsyncCacheStore, SyncCacheStore, str]:
     """Build a paired SyncCacheStore and AsyncCacheStore sharing local memory or POSIX SHM state."""
     sync_store = SyncCacheStore(
         url,
         capacity=capacity,
         default_ttl=None,
         key_prefix=_CACHE_KEY_PREFIX,
+        max_value_bytes=max_value_bytes,
+        arena_bytes=arena_bytes,
     )
     async_store = AsyncCacheStore.from_sync(sync_store)
     return async_store, sync_store, url
@@ -444,13 +428,6 @@ def _parse_generation(raw: bytes | None) -> int:
         return int(raw.decode("ascii").strip(), 10)
     except (UnicodeDecodeError, ValueError):
         return 0
-
-
-def _parse_chunk_count(header: bytes) -> int:
-    """Parse the chunk count from an SHM chunked-value manifest header."""
-    body = header[len(_CHUNK_HEADER_PREFIX) :].decode("ascii", "replace")
-    count_str, _, _ = body.partition(":")
-    return int(count_str) if count_str.isdigit() else 0
 
 
 def _qualname_if_trusted_struct(cls: type[Any]) -> str | None:

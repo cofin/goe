@@ -641,7 +641,8 @@ def _start_listener_server(
     resolved_with_workers = bool(settings.with_workers) if with_workers is None else bool(with_workers)
     resolved_drain_timeout = int(drain_timeout) if drain_timeout is not None else int(settings.drain_timeout_seconds)
     caller_shutdown = _parse_positive_int(os.environ.get("VERTEBRA_SHUTDOWN_TIMEOUT"))
-    resolved_shutdown_timeout = caller_shutdown if caller_shutdown is not None else resolved_drain_timeout + 5
+    explicit_shutdown = max(resolved_drain_timeout, caller_shutdown) if caller_shutdown is not None else None
+    env_shutdown_timeout = explicit_shutdown if explicit_shutdown is not None else max(30, resolved_drain_timeout + 5)
     resolved_tls_cert = tls_cert if tls_cert is not None else (settings.certfile if settings.ssl_enabled else None)
     resolved_tls_key = tls_key if tls_key is not None else (settings.keyfile if settings.ssl_enabled else None)
     resolved_reload = bool(reload or settings.reload)
@@ -654,7 +655,7 @@ def _start_listener_server(
         topology=resolved_topology,
         with_workers=resolved_with_workers,
         drain_timeout=resolved_drain_timeout,
-        shutdown_timeout=resolved_shutdown_timeout,
+        shutdown_timeout=explicit_shutdown,
         tls_cert=resolved_tls_cert,
         tls_key=resolved_tls_key,
         zpages=bool(zpages),
@@ -676,9 +677,9 @@ def _start_listener_server(
         env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(resolved_drain_timeout * 1000)
     elif not os.environ.get("VERTEBRA_DRAIN_TIMEOUT_MS", "").strip():
         env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(resolved_drain_timeout * 1000)
-    if caller_shutdown is None:
-        env["VERTEBRA_SHUTDOWN_TIMEOUT"] = str(resolved_shutdown_timeout)
-        env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(resolved_shutdown_timeout * 1000)
+    if caller_shutdown is None or caller_shutdown < resolved_drain_timeout:
+        env["VERTEBRA_SHUTDOWN_TIMEOUT"] = str(env_shutdown_timeout)
+        env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(env_shutdown_timeout * 1000)
     if with_workers is not None:
         env["VERTEBRA_WITH_WORKERS"] = "1" if resolved_with_workers else "0"
         env["OFFLOAD_LISTENER_WITH_WORKERS"] = "true" if resolved_with_workers else "false"
@@ -703,7 +704,11 @@ def _start_listener_worker(
     resolved_queues = _parse_queue_options(queue_values)
     resolved_drain_timeout = int(drain_timeout) if drain_timeout is not None else int(settings.drain_timeout_seconds)
     caller_shutdown = _parse_positive_int(os.environ.get("VERTEBRA_SHUTDOWN_TIMEOUT"))
-    resolved_shutdown_timeout = caller_shutdown if caller_shutdown is not None else resolved_drain_timeout + 5
+    resolved_shutdown_timeout = (
+        max(resolved_drain_timeout, caller_shutdown)
+        if caller_shutdown is not None
+        else max(30, resolved_drain_timeout + 5)
+    )
     cmd = build_worker_launch_command(
         queues=resolved_queues,
         concurrency=int(concurrency),
@@ -716,7 +721,7 @@ def _start_listener_worker(
         env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(resolved_drain_timeout * 1000)
     elif not os.environ.get("VERTEBRA_DRAIN_TIMEOUT_MS", "").strip():
         env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(resolved_drain_timeout * 1000)
-    if caller_shutdown is None:
+    if caller_shutdown is None or caller_shutdown < resolved_drain_timeout:
         env["VERTEBRA_SHUTDOWN_TIMEOUT"] = str(resolved_shutdown_timeout)
         env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(resolved_shutdown_timeout * 1000)
 

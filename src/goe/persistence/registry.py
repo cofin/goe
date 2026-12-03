@@ -3,9 +3,9 @@
 
 """Pooled SQLSpec Oracle configurations for the GOE admin, application, and Listener roles.
 
-``OracleDatabaseRegistry`` defaults its synchronous ``adm`` and ``app`` pools plus its asynchronous ``adm`` Listener
-pool to ``vertebra.extensions.sqlspec.adapters.oracle`` over pure-Rust TTC, falling back to
-``sqlspec.adapters.oracledb`` when ``thick_mode=True`` or when opening ``[proxy_schema]`` DDL sessions via
+``OracleDatabaseRegistry`` routes its synchronous ``adm`` and ``app`` pools and asynchronous ``adm`` Listener pool
+(including pure-Rust SEPS external wallets) to ``vertebra.extensions.sqlspec.adapters.oracle`` over TTC, falling back
+to ``sqlspec.adapters.oracledb`` only when ``thick_mode=True`` or when opening ``[proxy_schema]`` DDL sessions via
 ``connect_proxy``. Drivers are built with their pool's ``statement_config`` and ``driver_features`` so every driver of
 a pool shares one SQLSpec ``StatementCacheHolder`` and one observability runtime.
 """
@@ -20,12 +20,6 @@ from typing import Any, ClassVar, Final, Literal, cast
 
 import msgspec
 import oracledb
-from sqlspec.adapters.oracledb import (
-    OracleAsyncConfig as OracledbAsyncConfig,
-)
-from sqlspec.adapters.oracledb import (
-    OracleAsyncDriver as OracledbAsyncDriver,
-)
 from sqlspec.adapters.oracledb import (
     OracleSyncConfig as OracledbSyncConfig,
 )
@@ -74,15 +68,13 @@ __all__ = (
 
 type OracleRole = Literal["adm", "app"]
 type AnyOracleSyncConfig = OracleSyncConfig | OracledbSyncConfig
-type AnyOracleAsyncConfig = OracleAsyncConfig | OracledbAsyncConfig
 type AnyOracleSyncDriver = OracleSyncDriver | OracledbSyncDriver
-type AnyOracleAsyncDriver = OracleAsyncDriver | OracledbAsyncDriver
 
 POOL_MAX_SESSIONS: Final = 8
 POOL_PING_INTERVAL_SECONDS: Final = 60
 TRACEFILE_IDENTIFIER_SQL: Final = f'ALTER SESSION SET TRACEFILE_IDENTIFIER = "{FRONTEND_TRACE_ID}"'
 _SERVER_VERSION_SQL: Final = "SELECT version FROM v$instance"
-_WALLET_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".pem", ".sso"})
+_WALLET_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".pem", ".sso", ".p12"})
 ADM_DRIVER_FEATURES: Final[dict[str, Any]] = {
     "enable_session_tracing": True,
     "enable_lowercase_column_names": True,
@@ -111,6 +103,7 @@ class OracleConnectionSettings(FrozenBaseStruct, frozen=True, kw_only=True):
     app_password: str | None = None
     use_wallet: bool = False
     wallet_location: str | None = None
+    wallet_password: str | None = None
     thick_mode: bool = False
 
     def __repr__(self) -> str:
@@ -126,6 +119,8 @@ class OracleConnectionSettings(FrozenBaseStruct, frozen=True, kw_only=True):
         """Build settings from the GOE settings object (``rdbms_dsn``, ``ora_adm_*``, ``rdbms_app_*``, wallet, Thick)."""
         raw_wallet_location = getattr(connection_options, "oracle_wallet_location", None)
         wallet_location = str(raw_wallet_location) if raw_wallet_location else None
+        raw_wallet_password = getattr(connection_options, "oracle_wallet_password", None)
+        wallet_password = str(raw_wallet_password) if raw_wallet_password else None
         return cls(
             dsn=connection_options.rdbms_dsn,
             transport_dsn=connection_options.offload_transport_dsn or connection_options.rdbms_dsn,
@@ -135,6 +130,7 @@ class OracleConnectionSettings(FrozenBaseStruct, frozen=True, kw_only=True):
             app_password=connection_options.rdbms_app_pass,
             use_wallet=bool(connection_options.use_oracle_wallet),
             wallet_location=wallet_location,
+            wallet_password=wallet_password,
             thick_mode=bool(connection_options.oracledb_thick_mode),
         )
 
@@ -151,12 +147,10 @@ class OracleDatabaseRegistry:
         self._observability_config = build_db_observability_config()
         self._adm_config: AnyOracleSyncConfig = self._sync_config("adm")
         self._app_config: AnyOracleSyncConfig = self._sync_config("app")
-        self._adm_async_config: AnyOracleAsyncConfig | None = None
+        self._adm_async_config: OracleAsyncConfig | None = None
         self._server_version: str | None = None
         self._initialized_sync_clients: weakref.WeakSet[Any] = weakref.WeakSet()
-        self._initialized_sync_native: set[Any] = set()
         self._initialized_async_clients: weakref.WeakSet[Any] = weakref.WeakSet()
-        self._initialized_async_native: set[Any] = set()
         self._lock = threading.Lock()
 
     @property
@@ -175,33 +169,27 @@ class OracleDatabaseRegistry:
         return self._app_config
 
     @property
-    def adm_async_config(self) -> AnyOracleAsyncConfig:
-        """Return the lazily constructed Thin/TTC or SEPS-wallet async pool configuration for Listener reads."""
+    def adm_async_config(self) -> OracleAsyncConfig:
+        """Return the lazily constructed pure-Rust TTC async pool configuration for Listener reads."""
         if self._settings.thick_mode:
             raise OracleRegistryError("Listener async Oracle sessions require Thin mode (thick_mode=False)")
         if self._adm_async_config is None:
             with self._lock:
                 if self._adm_async_config is None:
-                    if self._uses_seps_wallet("adm"):
-                        self._adm_async_config = OracledbAsyncConfig(
-                            connection_config=cast("Any", self._async_pool_parameters()),
-                            driver_features=dict(ADM_DRIVER_FEATURES),
-                            observability_config=self._observability_config,
-                        )
-                    else:
-                        config = OracleAsyncConfig(
-                            connection_config=self._async_pool_parameters(),
-                            driver_features=dict(ADM_DRIVER_FEATURES),
-                            observability_config=self._observability_config,
-                            share_pool=False,
-                        )
-                        self._configure_ttc_driver_config(
-                            config,
-                            dsn=self._settings.dsn,
-                            user=self._settings.adm_user,
-                            features=ADM_DRIVER_FEATURES,
-                        )
-                        self._adm_async_config = config
+                    config = OracleAsyncConfig(
+                        connection_config=self._async_pool_parameters(),
+                        driver_features=dict(ADM_DRIVER_FEATURES),
+                        observability_config=self._observability_config,
+                        share_pool=False,
+                    )
+                    self._configure_ttc_driver_config(
+                        config,
+                        dsn=self._settings.dsn,
+                        user=self._settings.adm_user,
+                        password=self._settings.adm_password,
+                        features=ADM_DRIVER_FEATURES,
+                    )
+                    self._adm_async_config = config
         return self._adm_async_config
 
     @classmethod
@@ -285,23 +273,25 @@ class OracleDatabaseRegistry:
     @contextmanager
     def adm_session(self, *, action: str = "adm") -> Iterator[AnyOracleSyncDriver]:
         """Yield a pooled synchronous admin driver scoped to ``action``."""
-        self._ensure_sync_pool("adm")
+        pool = self._ensure_sync_pool("adm")
         with (
             SQLCommenterContext.scope({"module": FRONTEND_TRACE_MODULE, "action": action}),
             self._adm_config.provide_session() as driver,
         ):
-            self._ensure_connection_initialized(driver.connection)
+            if not isinstance(pool, SyncOraclePool):
+                self._ensure_connection_initialized(driver.connection)
             self._apply_trace_attributes(driver.connection, module=FRONTEND_TRACE_MODULE, action=action)
             yield driver
 
     @asynccontextmanager
-    async def adm_async_session(self, *, action: str = "adm") -> AsyncIterator[AnyOracleAsyncDriver]:
+    async def adm_async_session(self, *, action: str = "adm") -> AsyncIterator[OracleAsyncDriver]:
         """Yield a pooled asynchronous admin driver scoped to ``action``."""
         config = self.adm_async_config
-        await self._ensure_async_pool(config)
+        pool = await self._ensure_async_pool(config)
         with SQLCommenterContext.scope({"module": FRONTEND_TRACE_MODULE, "action": action}):
             async with config.provide_session() as driver:
-                await self._ensure_async_connection_initialized(driver.connection)
+                if not isinstance(pool, AsyncOraclePool):
+                    await self._ensure_async_connection_initialized(driver.connection)
                 self._apply_trace_attributes(driver.connection, module=FRONTEND_TRACE_MODULE, action=action)
                 yield driver
 
@@ -309,7 +299,8 @@ class OracleDatabaseRegistry:
         """Acquire a connection from the role pool and tag its session trace attributes."""
         pool = self._ensure_sync_pool(role)
         connection = pool.acquire()
-        self._ensure_connection_initialized(connection)
+        if not isinstance(pool, SyncOraclePool):
+            self._ensure_connection_initialized(connection)
         self._apply_trace_attributes(connection, module=FRONTEND_TRACE_MODULE, action=action)
         return connection
 
@@ -326,7 +317,8 @@ class OracleDatabaseRegistry:
         pool = self._ensure_sync_pool("app")
         connection = pool.acquire()
         try:
-            self._ensure_connection_initialized(connection)
+            if not isinstance(pool, SyncOraclePool):
+                self._ensure_connection_initialized(connection)
             self._apply_trace_attributes(connection, module=module, action=action)
             yield connection
         finally:
@@ -342,6 +334,8 @@ class OracleDatabaseRegistry:
         if wallet_location is not None:
             connect_kwargs["wallet_location"] = wallet_location
             connect_kwargs["config_dir"] = wallet_location
+        if self._settings.wallet_password:
+            connect_kwargs["wallet_password"] = self._settings.wallet_password
         if self._settings.use_wallet:
             connect_kwargs["externalauth"] = True
             connection = oracledb.connect(user=f"[{proxy_schema}]", **connect_kwargs)
@@ -364,30 +358,20 @@ class OracleDatabaseRegistry:
             if wallet_location is not None:
                 connect_kwargs["wallet_location"] = wallet_location
                 connect_kwargs["config_dir"] = wallet_location
+            if self._settings.wallet_password:
+                connect_kwargs["wallet_password"] = self._settings.wallet_password
             connection = oracledb.connect(user=user, password=password, **connect_kwargs)
             self.initialize_session(connection)
             self._apply_trace_attributes(connection, module=FRONTEND_TRACE_MODULE, action=action)
             return connection
-        if isinstance(self._adm_config, OracleSyncConfig):
-            driver_cfg = msgspec.structs.replace(self._adm_config.driver_config, user=user, password=password)
-        else:
-            params: OraclePoolParams = {"dsn": self._settings.dsn, "user": user, "password": password}
-            wallet_location = self._resolved_wallet_location()
-            if wallet_location is not None:
-                params["wallet_location"] = wallet_location
-            temp_config = OracleSyncConfig(
-                connection_config=params,
-                driver_features=dict(ADM_DRIVER_FEATURES),
-                observability_config=self._observability_config,
-                share_pool=False,
-            )
-            self._configure_ttc_driver_config(
-                temp_config,
-                dsn=self._settings.dsn,
-                user=user,
-                features=ADM_DRIVER_FEATURES,
-            )
-            driver_cfg = temp_config.driver_config
+        assert isinstance(self._adm_config, OracleSyncConfig)
+        driver_cfg = msgspec.structs.replace(
+            self._adm_config.driver_config,
+            user=user,
+            password=password,
+            auth_mode="password",
+            externalauth=False,
+        )
         client = SyncOracleClient(**driver_cfg.to_client_kwargs())
         client.connect()
         self.initialize_session(client)
@@ -424,7 +408,6 @@ class OracleDatabaseRegistry:
                 config.close_pool()
         with self._lock:
             self._initialized_sync_clients.clear()
-            self._initialized_sync_native.clear()
 
     async def aclose(self) -> None:
         """Close the asynchronous connection pool when initialized."""
@@ -432,39 +415,30 @@ class OracleDatabaseRegistry:
             await self._adm_async_config.close_pool()
         with self._lock:
             self._initialized_async_clients.clear()
-            self._initialized_async_native.clear()
 
     def _config(self, role: OracleRole) -> AnyOracleSyncConfig:
         """Return the synchronous pool configuration for ``role``."""
         return self._adm_config if role == "adm" else self._app_config
 
-    def _uses_seps_wallet(self, role: OracleRole) -> bool:
-        """Return True when wallet mode omits explicit user/password credentials (SEPS external auth)."""
-        if not self._settings.use_wallet:
-            return False
-        if role == "adm":
-            return not (self._settings.adm_user and self._settings.adm_password)
-        return not (self._settings.app_user and self._settings.app_password)
-
     def _sync_config(self, role: OracleRole) -> AnyOracleSyncConfig:
         """Build the synchronous pool configuration for ``role``."""
         features = ADM_DRIVER_FEATURES if role == "adm" else APP_DRIVER_FEATURES
-        params = self._pool_parameters(role)
-        if self._settings.thick_mode or self._uses_seps_wallet(role):
+        if self._settings.thick_mode:
             return OracledbSyncConfig(
-                connection_config=cast("Any", params),
+                connection_config=cast("Any", self._pool_parameters(role, for_oracledb=True)),
                 driver_features=dict(features),
                 observability_config=self._observability_config,
             )
         config = OracleSyncConfig(
-            connection_config=params,
+            connection_config=self._pool_parameters(role, for_oracledb=False),
             driver_features=dict(features),
             observability_config=self._observability_config,
             share_pool=False,
         )
         dsn = self._settings.dsn if role == "adm" else self._settings.transport_dsn
         user = self._settings.adm_user if role == "adm" else self._settings.app_user
-        self._configure_ttc_driver_config(config, dsn=dsn, user=user, features=features)
+        password = self._settings.adm_password if role == "adm" else self._settings.app_password
+        self._configure_ttc_driver_config(config, dsn=dsn, user=user, password=password, features=features)
         return config
 
     def _configure_ttc_driver_config(
@@ -473,9 +447,10 @@ class OracleDatabaseRegistry:
         *,
         dsn: str,
         user: str | None,
+        password: str | None,
         features: dict[str, Any],
     ) -> None:
-        """Synchronize wallet, TNS alias, and codec flags onto ``config.driver_config``."""
+        """Synchronize SEPS wallet auth mode, TNS alias, and codec flags onto ``config.driver_config``."""
         native_features = NativeOracleDriverFeatures(
             enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True)),
             enable_uuid_binary=bool(features.get("enable_uuid_binary", False)),
@@ -483,16 +458,20 @@ class OracleDatabaseRegistry:
             enable_session_tracing=bool(features.get("enable_session_tracing", False)),
         )
         updates: dict[str, Any] = {"driver_features": native_features}
-        if self._settings.use_wallet and not user:
-            updates["user"] = ""
-            updates["password"] = ""
+        if self._settings.use_wallet and not (user and password):
+            updates["auth_mode"] = "external"
+            updates["externalauth"] = True
+            if not user:
+                updates["user"] = ""
+            if not password:
+                updates["password"] = ""
         wallet_location = self._resolved_wallet_location()
         if wallet_location is not None and self._is_tns_alias(dsn):
             updates["tns_alias"] = dsn
         config.driver_config = msgspec.structs.replace(config.driver_config, **updates)
 
-    def _pool_parameters(self, role: OracleRole) -> OraclePoolParams:
-        """Return typed pool parameters for ``role``."""
+    def _pool_parameters(self, role: OracleRole, *, for_oracledb: bool = False) -> OraclePoolParams:
+        """Return typed pool parameters for ``role``, keeping oracledb-only pool options off TTC configs."""
         settings = self._settings
         if role == "adm":
             user, password, dsn = settings.adm_user, settings.adm_password, settings.dsn
@@ -502,21 +481,25 @@ class OracleDatabaseRegistry:
             "dsn": dsn,
             "min": 0,
             "max": POOL_MAX_SESSIONS,
-            "increment": 1,
-            "getmode": oracledb.POOL_GETMODE_FORCEGET,
             "ping_interval": POOL_PING_INTERVAL_SECONDS,
             "session_callback": OracleDatabaseRegistry.initialize_session,
         }
-        if settings.thick_mode:
-            parameters["thick_mode"] = True
+        if for_oracledb:
+            parameters["increment"] = 1
+            parameters["getmode"] = oracledb.POOL_GETMODE_FORCEGET
+            if settings.thick_mode:
+                parameters["thick_mode"] = True
         wallet_location = self._resolved_wallet_location()
         if wallet_location is not None:
             parameters["wallet_location"] = wallet_location
             parameters["config_dir"] = wallet_location
+        if settings.wallet_password:
+            parameters["wallet_password"] = settings.wallet_password
         if settings.use_wallet:
             if not (user and password):
                 parameters["externalauth"] = True
-                parameters["homogeneous"] = False
+                if for_oracledb:
+                    parameters["homogeneous"] = False
             if user:
                 parameters["user"] = user
             if password:
@@ -529,14 +512,13 @@ class OracleDatabaseRegistry:
         return parameters
 
     def _async_pool_parameters(self) -> OraclePoolParams:
-        """Return Thin/TTC async pool parameters for the admin role."""
-        parameters = cast("OraclePoolParams", dict(self._pool_parameters("adm")))
-        parameters.pop("thick_mode", None)
+        """Return pure-Rust TTC async pool parameters for the admin role."""
+        parameters = cast("OraclePoolParams", dict(self._pool_parameters("adm", for_oracledb=False)))
         parameters["session_callback"] = OracleDatabaseRegistry.initialize_async_session
         return parameters
 
     def _resolved_wallet_location(self) -> str | None:
-        """Return normalized wallet path, mapping ``ewallet.pem`` / ``cwallet.sso`` files to their directory."""
+        """Return normalized wallet path, mapping ``ewallet.pem``, ``cwallet.sso``, and ``ewallet.p12`` to their dir."""
         raw = self._settings.wallet_location
         if not raw:
             return None
@@ -563,12 +545,10 @@ class OracleDatabaseRegistry:
                 config.connection_instance = SyncOraclePool(config.driver_config)
             return config.connection_instance
 
-    async def _ensure_async_pool(self, config: AnyOracleAsyncConfig) -> Any:
-        """Return the active asynchronous pool for ``config``, lazily creating it in TTC or oracledb mode."""
+    async def _ensure_async_pool(self, config: OracleAsyncConfig) -> Any:
+        """Return the active asynchronous pool for ``config``, lazily creating ``AsyncOraclePool`` in TTC mode."""
         if config.connection_instance is not None:
             return config.connection_instance
-        if isinstance(config, OracledbAsyncConfig):
-            return await config.provide_pool()
         with self._lock:
             if config.connection_instance is None:
                 config.connection_instance = AsyncOraclePool(config.driver_config)
@@ -576,58 +556,39 @@ class OracleDatabaseRegistry:
 
     def _ensure_connection_initialized(self, connection: Any) -> None:
         """Execute ``TRACEFILE_IDENTIFIER_SQL`` once per newly created native TTC synchronous client."""
+        if getattr(connection, "_session_callback_ran", False):
+            return
         raw_client = getattr(connection, "client", connection)
         if not isinstance(raw_client, SyncOracleClient):
             return
         with self._lock:
-            if self._is_client_tracked(raw_client, self._initialized_sync_clients, self._initialized_sync_native):
+            if raw_client in self._initialized_sync_clients:
                 return
         self.initialize_session(raw_client)
         with self._lock:
-            self._track_client(raw_client, self._initialized_sync_clients, self._initialized_sync_native)
+            self._initialized_sync_clients.add(raw_client)
 
     async def _ensure_async_connection_initialized(self, connection: Any) -> None:
         """Execute ``TRACEFILE_IDENTIFIER_SQL`` once per newly created native TTC asynchronous client."""
+        if getattr(connection, "_session_callback_ran", False):
+            return
         raw_client = getattr(connection, "client", connection)
         if not isinstance(raw_client, AsyncOracleClient):
             return
         with self._lock:
-            if self._is_client_tracked(raw_client, self._initialized_async_clients, self._initialized_async_native):
+            if raw_client in self._initialized_async_clients:
                 return
         await self.initialize_async_session(raw_client)
         with self._lock:
-            self._track_client(raw_client, self._initialized_async_clients, self._initialized_async_native)
+            self._initialized_async_clients.add(raw_client)
 
     def _forget_sync_client(self, connection: Any) -> None:
         """Remove a discarded synchronous client from initialization tracking under ``self._lock``."""
         raw_client = getattr(connection, "client", connection)
+        if not isinstance(raw_client, SyncOracleClient):
+            return
         with self._lock:
-            try:
-                self._initialized_sync_clients.discard(raw_client)
-            except TypeError:
-                pass
-            self._initialized_sync_native.discard(raw_client)
-
-    @staticmethod
-    def _is_client_tracked(raw_client: Any, weak_clients: weakref.WeakSet[Any], native_clients: set[Any]) -> bool:
-        """Check whether ``raw_client`` is tracked as initialized, pruning closed native clients."""
-        closed_clients = [client for client in native_clients if getattr(client, "closed", False)]
-        for closed_client in closed_clients:
-            native_clients.discard(closed_client)
-        try:
-            if raw_client in weak_clients:
-                return True
-        except TypeError:
-            pass
-        return raw_client in native_clients
-
-    @staticmethod
-    def _track_client(raw_client: Any, weak_clients: weakref.WeakSet[Any], native_clients: set[Any]) -> None:
-        """Record ``raw_client`` in ``weak_clients`` when weakrefable, falling back to ``native_clients``."""
-        try:
-            weak_clients.add(raw_client)
-        except TypeError:
-            native_clients.add(raw_client)
+            self._initialized_sync_clients.discard(raw_client)
 
     def _ensure_client_mode(self) -> None:
         """Initialize python-oracledb Thick mode on demand when configured."""

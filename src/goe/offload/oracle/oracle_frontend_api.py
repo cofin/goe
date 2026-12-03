@@ -19,7 +19,7 @@ import msgspec
 import oracledb as cxo
 from numpy import datetime64
 from sqlspec.core.sqlcommenter import SQLCommenterContext
-from vertebra._oracle import OracleOutBindVar, SyncOracleClient, SyncOracleCursor
+from vertebra._oracle import SyncOracleClient, SyncOracleCursor
 
 from goe.offload import offload_constants
 from goe.offload.frontend_api import (
@@ -513,32 +513,19 @@ class OracleFrontendApi(FrontendApiInterface):
         self._open_cursor()
         try:
             assert self._db_curs is not None
-            if self._is_ttc_cursor(self._db_conn, self._db_curs, required_oracledb_method="callproc"):
-                plsql = (
-                    "BEGIN offload.get_column_low_high_dates("
-                    ":owner, :table_name, :column_name, :low_date, :high_date"
-                    "); END;"
-                )
-                binds = {"owner": schema, "table_name": table_name, "column_name": column_name}
-                exec_result = self._db_curs.execute(
-                    plsql,
-                    binds,
-                    out_binds={"low_date": "DATE", "high_date": "DATE"},
-                )
-                out_payload = getattr(self._db_curs, "out_binds", None)
-                if out_payload is None:
-                    out_payload = getattr(exec_result, "out_binds", None)
-                low_val = self._extract_out_bind(out_payload, "low_date", position=0)
-                high_val = self._extract_out_bind(out_payload, "high_date", position=1)
-            else:
-                low = self._db_curs.var(cxo.DB_TYPE_DATE)
-                high = self._db_curs.var(cxo.DB_TYPE_DATE)
-                self._db_curs.callproc(
-                    "offload.get_column_low_high_dates",
-                    [schema, table_name, column_name, low, high],
-                )
-                low_val = low.getvalue() if low else None
-                high_val = high.getvalue() if high else None
+            date_type = (
+                "DATE"
+                if self._is_ttc_cursor(self._db_conn, self._db_curs, required_oracledb_method="callproc")
+                else cxo.DB_TYPE_DATE
+            )
+            low = self._db_curs.var(date_type)
+            high = self._db_curs.var(date_type)
+            self._db_curs.callproc(
+                "offload.get_column_low_high_dates",
+                [schema, table_name, column_name, low, high],
+            )
+            low_val = low.getvalue() if low else None
+            high_val = high.getvalue() if high else None
             return (
                 datetime64(low_val) if low_val is not None else None,
                 datetime64(high_val) if high_val is not None else None,
@@ -802,7 +789,7 @@ class OracleFrontendApi(FrontendApiInterface):
         not_when_dry_running=False,
         commit=False,
     ):
-        """Execute an Oracle PL/SQL function or procedure across both TTC ``out_binds`` and ``oracledb``."""
+        """Execute an Oracle PL/SQL function or procedure via native ``callfunc`` / ``callproc`` on TTC and oracledb."""
         logger.debug("Calling SQL function %s" % sql_fn)
         self._open_cursor()
         try:
@@ -814,24 +801,26 @@ class OracleFrontendApi(FrontendApiInterface):
                 return None
 
             assert self._db_curs is not None
-            required_method = "callfunc" if return_type else "callproc"
-            if self._is_ttc_cursor(self._db_conn, self._db_curs, required_oracledb_method=required_method):
-                return self._execute_plsql_function_ttc(
-                    sql_fn,
-                    return_type=return_type,
-                    return_type_name=return_type_name,
-                    arg_list=arg_list,
-                )
-
-            if return_type:
-                if return_type == cxo.DB_TYPE_OBJECT and return_type_name:
+            is_ttc = self._is_ttc_connection(self._db_conn) or isinstance(self._db_curs, SyncOracleCursor)
+            if return_type is not None:
+                if return_type == cxo.DB_TYPE_OBJECT or return_type_name:
+                    if is_ttc:
+                        raise FrontendApiException(
+                            f"Oracle object return type ({return_type_name or return_type}) "
+                            "is not supported on TTC connections"
+                        )
                     assert self._db_conn is not None
-                    return_type = self._db_conn.gettype(return_type_name)
+                    if return_type == cxo.DB_TYPE_OBJECT and return_type_name:
+                        return_type = self._db_conn.gettype(return_type_name)
+                effective_return_type = self._ttc_out_bind_type(return_type) if is_ttc else return_type
                 if arg_list:
-                    return_val = self._db_curs.callfunc(sql_fn, return_type, arg_list)
+                    return_val = self._db_curs.callfunc(sql_fn, effective_return_type, arg_list)
                 else:
-                    return_val = self._db_curs.callfunc(sql_fn, return_type)
-                return self._cx_getvalue(return_val)
+                    return_val = self._db_curs.callfunc(sql_fn, effective_return_type)
+                value = self._cx_getvalue(return_val)
+                if is_ttc and hasattr(value, "read"):
+                    return value.read()
+                return value
             if arg_list:
                 self._db_curs.callproc(sql_fn, arg_list)
             else:
@@ -841,61 +830,6 @@ class OracleFrontendApi(FrontendApiInterface):
             self._close_cursor()
             if commit and self._db_conn:
                 self._db_conn.commit()
-
-    def _execute_plsql_function_ttc(
-        self,
-        sql_fn: str,
-        *,
-        return_type: Any = None,
-        return_type_name: str | None = None,
-        arg_list: list[Any] | None = None,
-    ) -> Any:
-        """Execute a PL/SQL function or procedure via an anonymous block with ``vertebra._oracle`` ``out_binds``."""
-        assert self._db_curs is not None
-        binds: dict[str, Any] = {}
-        out_binds: dict[str, str] = {}
-        out_var_args: list[tuple[str, Any]] = []
-        arg_placeholders: list[str] = []
-        for idx, arg in enumerate(arg_list or []):
-            bind_name = f"arg_{idx}"
-            arg_placeholders.append(f":{bind_name}")
-            if isinstance(arg, OracleOutBindVar):
-                out_binds[bind_name] = self._ttc_out_bind_type(arg.type_code)
-                out_var_args.append((bind_name, arg))
-            else:
-                binds[bind_name] = arg
-
-        args_clause = f"({', '.join(arg_placeholders)})" if arg_placeholders else ""
-        if return_type is not None:
-            if return_type == cxo.DB_TYPE_OBJECT or return_type_name:
-                raise FrontendApiException(
-                    f"Oracle object return type ({return_type_name or return_type}) is not supported on TTC connections"
-                )
-            out_binds["ret_val"] = self._ttc_out_bind_type(return_type)
-            plsql = f"BEGIN :ret_val := {sql_fn}{args_clause}; END;"
-        else:
-            plsql = f"BEGIN {sql_fn}{args_clause}; END;"
-
-        if out_binds:
-            exec_result = self._db_curs.execute(plsql, binds, out_binds=out_binds)
-        else:
-            exec_result = self._db_curs.execute(plsql, binds)
-
-        out_payload = getattr(self._db_curs, "out_binds", None)
-        if out_payload is None:
-            out_payload = getattr(exec_result, "out_binds", None)
-
-        for offset, (bind_name, out_var) in enumerate(out_var_args):
-            out_val = self._extract_out_bind(out_payload, bind_name, position=offset)
-            out_var.setvalue(0, out_val)
-
-        if return_type is None:
-            return None
-
-        ret_val = self._extract_out_bind(out_payload, "ret_val", position=len(out_var_args))
-        if hasattr(ret_val, "read"):
-            return ret_val.read()
-        return self._cx_getvalue(ret_val)
 
     def _execute_query_fetch_x(
         self,

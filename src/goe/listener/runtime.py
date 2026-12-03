@@ -31,7 +31,7 @@ __all__ = (
 )
 
 DEFAULT_APP_TARGET: Final[str] = "goe.listener.app:app"
-MIN_VERTEBRA_VERSION: Final[tuple[int, int, int]] = (0, 8, 0)
+MIN_VERTEBRA_VERSION: Final[tuple[int, int, int]] = (0, 9, 0)
 _VERSION_RE: Final[re.Pattern[str]] = re.compile(
     r"^v?(?P<release>\d+(?:\.\d+)*)"
     r"(?:(?P<pre>a|b|rc|alpha|beta|c|pre|preview|\.dev|dev)\d*)?"
@@ -89,7 +89,7 @@ def verify_listener_runtime(
     vtb_executable: str | Path | None | UnsetType = UNSET,
     supervisor_module: object | None | UnsetType = UNSET,
 ) -> ListenerRuntimeReport:
-    """Verify vertebra-core>=0.8.0 metadata, native extension, server binary, and supervisor exports."""
+    """Verify vertebra-core>=0.9.0 metadata, native extension, server binary, and supervisor exports."""
     version_criterion, resolved_version = _check_vertebra_version(vertebra_version)
     native_criterion = _check_native_extension(native_module)
     binary_criterion, binary_path = _check_server_binary(
@@ -136,7 +136,10 @@ def build_server_launch_command(
 
     ``drain_timeout`` and ``shutdown_timeout`` are specified in seconds and converted to
     milliseconds for ``vtb run`` (``--drain-timeout`` / ``--shutdown-timeout``). When
-    ``reload=True``, the builder targets ``vtb dev`` because ``vtb run`` does not accept
+    ``shutdown_timeout`` is omitted, ``--shutdown-timeout`` is not passed so ``vtb run``
+    applies its native ``max(30000, drain_timeout + 5000)`` default. Explicit values below
+    ``drain_timeout`` are clamped to ``drain_timeout`` so ``vtb run`` validation passes.
+    When ``reload=True``, the builder targets ``vtb dev`` because ``vtb run`` does not accept
     a ``--reload`` flag.
     """
     if reload:
@@ -151,9 +154,6 @@ def build_server_launch_command(
             "--with-workers" if with_workers else "--no-workers",
         ]
     resolved_drain = max(1, int(drain_timeout))
-    resolved_shutdown = (
-        max(resolved_drain + 5, int(shutdown_timeout)) if shutdown_timeout is not None else resolved_drain + 5
-    )
     cmd: list[str] = [
         "vtb",
         "run",
@@ -170,10 +170,11 @@ def build_server_launch_command(
         str(topology),
         "--drain-timeout",
         str(resolved_drain * 1000),
-        "--shutdown-timeout",
-        str(resolved_shutdown * 1000),
-        "--with-workers" if with_workers else "--no-workers",
     ]
+    if shutdown_timeout is not None:
+        resolved_shutdown = max(resolved_drain, int(shutdown_timeout))
+        cmd.extend(["--shutdown-timeout", str(resolved_shutdown * 1000)])
+    cmd.append("--with-workers" if with_workers else "--no-workers")
     if tls_cert:
         cmd.extend(["--tls-cert", str(tls_cert)])
     if tls_key:
@@ -227,7 +228,7 @@ def build_worker_launch_command(
 def _check_vertebra_version(
     version_override: str | None | UnsetType,
 ) -> tuple[RuntimeCriterionResult, str]:
-    """Verify vertebra-core>=0.8.0 package metadata is installed."""
+    """Verify vertebra-core>=0.9.0 package metadata is installed."""
     resolved = _resolve_vertebra_version() if isinstance(version_override, UnsetType) else version_override
     min_str = ".".join(str(part) for part in MIN_VERTEBRA_VERSION)
     if resolved is None:

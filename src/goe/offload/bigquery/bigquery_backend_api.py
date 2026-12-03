@@ -23,11 +23,10 @@ from google.cloud import bigquery, kms
 from google.cloud.exceptions import NotFound
 from numpy import datetime64
 from vertebra._bigquery import SyncBigQueryClient
-from vertebra._vertebra import ArrowCursor as _RustArrowCursor
 from vertebra._vertebra import BigQueryError
 
 from goe import __version__ as GOE_VERSION
-from goe.config.gcp_credentials import build_gcp_auth_options, resolve_gcp_credentials
+from goe.config.gcp_credentials import build_gcp_auth_options, build_gcp_token_cache, resolve_gcp_credentials
 from goe.observability.bigquery import merge_trace_labels, record_bigquery_job_metadata, traced_bigquery_job
 from goe.offload.backend_api import (
     CONNECT_DETAIL,
@@ -1631,8 +1630,9 @@ LIMIT 1""" % {
             try:
                 return pa.RecordBatchReader.from_stream(arrow_cursor)
             finally:
-                if isinstance(arrow_cursor, _RustArrowCursor):
-                    arrow_cursor.release()
+                close_fn = getattr(arrow_cursor, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     def _add_kms_key_to_job_config(self, job_config):
         """Add kms key details (if set) to job config"""
@@ -1947,17 +1947,19 @@ LIMIT 1""" % {
         )
 
     def _get_storage_client(self) -> SyncBigQueryClient | None:
-        """Lazily initialize SyncBigQueryClient bound to the resolved GOE GCP auth options."""
+        """Lazily initialize SyncBigQueryClient bound to resolved GOE GCP auth options and shared token cache."""
         if self._storage_client is not None:
             return self._storage_client
         if self._do_not_connect:
             return None
         auth_options = build_gcp_auth_options(self._connection_options)
+        token_cache = build_gcp_token_cache(self._connection_options)
         self._storage_client = SyncBigQueryClient(
             project_id=self._effective_project_name(),
             location=self._bigquery_dataset_location,
             labels=self.job_labels() or None,
             auth_options=auth_options,
+            token_cache=token_cache,
         )
         return self._storage_client
 

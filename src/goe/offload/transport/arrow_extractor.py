@@ -288,9 +288,10 @@ class OracleArrowStreamExtractor:
                     yield batch
             return
         if hasattr(arrow_result, "__arrow_c_stream__"):
-            for batch in pa.RecordBatchReader.from_stream(arrow_result):
-                if batch.num_rows > 0:
-                    yield batch
+            with pa.RecordBatchReader.from_stream(arrow_result) as stream_reader:
+                for batch in stream_reader:
+                    if batch.num_rows > 0:
+                        yield batch
             return
         to_table_fn = getattr(arrow_result, "to_arrow_table", None)
         if callable(to_table_fn):
@@ -426,8 +427,8 @@ class OracleArrowStreamExtractor:
             return ora_df.to_batches()
         if isinstance(ora_df, pa.RecordBatchReader):
             return list(ora_df)
-        reader = pa.RecordBatchReader.from_stream(ora_df)
-        return list(reader)
+        with pa.RecordBatchReader.from_stream(ora_df) as reader:
+            return list(reader)
 
     def _needs_python_wrangling(self, field_name: str, src_col: ColumnSpec | None) -> bool:
         """Return True when a column requires base64 decoding or TIMESTAMP WITH LOCAL TIME ZONE dot stripping."""

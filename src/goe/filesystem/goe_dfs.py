@@ -418,7 +418,9 @@ class CloudStorageDfsAdapter(GOEDfs):
             config=config,
         )
         self._db_path_suffix = db_path_suffix
-        self._google_kms_key_name = google_kms_key_name
+        self._google_kms_key_name = (
+            google_kms_key_name if google_kms_key_name is not None else self._storage_service._google_kms_key_name
+        )
         self._azure_account_name = azure_account_name
         self._azure_account_domain = self._storage_service._azure_account_domain
         self._config = config

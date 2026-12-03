@@ -17,7 +17,7 @@ from typing import Any, ClassVar
 
 import msgspec
 from numpy import datetime64
-from vertebra.db.driver import AzureEntraTokenProvider
+from vertebra.extensions.sqlspec.adapters.mssql import AzureEntraTokenProvider
 
 from goe.observability.db import build_db_observability_config
 from goe.offload.backend_api import (
@@ -450,13 +450,15 @@ class BackendSynapseApi(BackendApiInterface):
         return results
 
     def close(self):
-        """Close the Synapse pool when managed by ``MSSQLSyncConfig`` or close a standalone client."""
-        if self._mssql_config is not None:
-            if hasattr(self._mssql_config, "close_pool"):
-                self._mssql_config.close_pool()
-        elif self._client is not None:
-            self._client.close()
-        self._client = None
+        """Close the standalone Synapse client and any pooled connection managed by ``MSSQLSyncConfig``."""
+        client, self._client = self._client, None
+        config = self._mssql_config
+        try:
+            if client is not None and (config is None or client is not getattr(config, "connection_instance", None)):
+                client.close()
+        finally:
+            if config is not None and hasattr(config, "close_pool"):
+                config.close_pool()
 
     def compute_stats(
         self,

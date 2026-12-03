@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,10 @@ class PreconditionSpyStore:
     def delete(self, path: str) -> None:
         """Delete object at path."""
         self._store.delete(path)
+
+    def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
+        """Delete multiple objects via SyncObjectStore.delete_many."""
+        return self._store.delete_many(paths, batch_size=batch_size)
 
     def list(self, prefix: str = "") -> list[ObjectMeta]:
         """List objects matching prefix."""

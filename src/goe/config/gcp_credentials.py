@@ -13,7 +13,6 @@ from typing import Any, cast
 import google.auth
 from google.auth import compute_engine, external_account, external_account_authorized_user, impersonated_credentials
 from google.auth.credentials import Credentials
-from google.auth.exceptions import DefaultCredentialsError
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from vertebra.storage import SyncGcpTokenCache
@@ -119,7 +118,12 @@ def build_gcp_token_cache(
     with _BUNDLE_CACHE_LOCK:
         token_cache = _TOKEN_CACHE_REGISTRY.get(cache_key)
         if token_cache is None:
-            token_cache = SyncGcpTokenCache(options, list(target_scopes), allow_ambient_adc=True)
+            try:
+                token_cache = SyncGcpTokenCache(options, list(target_scopes), allow_ambient_adc=True)
+            except ValueError as exc:
+                if _is_impersonation_config_error(exc):
+                    raise OffloadOptionError(str(exc)) from exc
+                raise
             _TOKEN_CACHE_REGISTRY[cache_key] = token_cache
     return token_cache
 
@@ -247,49 +251,65 @@ def _build_auth_options(
     app_creds: str | None,
     target_scopes: tuple[str, ...],
 ) -> dict[str, str]:
-    adc_project, effective_target_principal = _validate_impersonation_and_adc_project(
-        explicit_project, target_principal, quota_project, target_scopes
-    )
-    project = explicit_project or adc_project or fallback_project
     options: dict[str, str] = {"allow_ambient_adc": "true"}
     if app_creds:
         options["application_credentials_path"] = app_creds
-    if effective_target_principal:
-        options["target_service_account"] = effective_target_principal
     if quota_project:
         options["quota_project_id"] = quota_project
-    if project:
-        options["project_id"] = project
     if target_scopes:
         options["scopes"] = ",".join(target_scopes)
+    adc_project, effective_target_principal = _probe_token_cache_metadata(
+        options,
+        explicit_project=explicit_project,
+        target_principal=target_principal,
+        target_scopes=target_scopes,
+    )
+    project = explicit_project or adc_project or fallback_project
+    if effective_target_principal:
+        options["target_service_account"] = effective_target_principal
+    if project:
+        options["project_id"] = project
     return options
 
 
-def _validate_impersonation_and_adc_project(
+def _probe_token_cache_metadata(
+    base_options: dict[str, str],
+    *,
     explicit_project: str | None,
     target_principal: str | None,
-    quota_project: str | None,
     target_scopes: tuple[str, ...],
 ) -> tuple[str | None, str | None]:
     if explicit_project is not None and target_principal is None:
         return None, None
     try:
-        source_credentials, adc_project = google.auth.default(
-            scopes=list(target_scopes), quota_project_id=quota_project
-        )
-    except DefaultCredentialsError:
+        base_cache = SyncGcpTokenCache(base_options, list(target_scopes), allow_ambient_adc=True)
+    except ValueError as exc:
+        if _is_impersonation_config_error(exc):
+            raise OffloadOptionError(str(exc)) from exc
         return None, target_principal
-    resolved_project = adc_project if isinstance(adc_project, str) and adc_project else None
+    resolved_project = base_cache.project_id or None
+    existing_target = base_cache.target_service_account
     effective_target_principal = target_principal
-    if target_principal and isinstance(source_credentials, impersonated_credentials.Credentials):
-        existing_principal = source_credentials.service_account_email
-        if existing_principal != target_principal:
-            raise OffloadOptionError(
-                f"ADC credentials are already impersonating {existing_principal}, which conflicts with "
-                f"GOOGLE_IMPERSONATE_SERVICE_ACCOUNT={target_principal}"
-            )
-        effective_target_principal = None
+    if target_principal:
+        if existing_target:
+            if existing_target != target_principal:
+                raise OffloadOptionError(
+                    f"ADC credentials are already impersonating {existing_target}, which conflicts with "
+                    f"GOOGLE_IMPERSONATE_SERVICE_ACCOUNT={target_principal}"
+                )
+            effective_target_principal = None
+        elif base_cache.has_service_account_key and base_cache.service_account_email == target_principal:
+            raise OffloadOptionError(f"Service account '{target_principal}' cannot impersonate itself")
     return resolved_project, effective_target_principal
+
+
+def _is_impersonation_config_error(exc: ValueError) -> bool:
+    message = str(exc)
+    return (
+        "conflicting impersonation" in message
+        or "cannot impersonate itself" in message
+        or "service_account_impersonation_url" in message
+    )
 
 
 def _config_or_env(config: object | None, attribute: str, env_name: str) -> str | None:

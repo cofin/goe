@@ -34,8 +34,9 @@ from vertebra.server._exception_policy import (
     handle_exception_async,
 )
 from vertebra.server._routing import RouterTable
-from vertebra.telemetry import TelemetryConfig, TelemetryPlugin
+from vertebra.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 
+from goe.listener import security as security_module
 from goe.listener.config.application import ListenerSettings
 from goe.listener.exceptions import (
     ApplicationError,
@@ -157,9 +158,11 @@ def test_http_span_uses_route_template_name_records_500_exception_and_detaches_o
     memory_runtime: runtime.ObservabilityRuntime,
 ) -> None:
     """Verify low-cardinality route span names, after_exception ERROR recording, and capacity-eviction context detach."""
+    evicted_events: list[tuple[int, OpenSpanInfo]] = []
     plugin = ListenerTelemetryPlugin(
         memory_runtime,
         config=TelemetryConfig(service_name="goe-listener-test", open_span_capacity=1),
+        on_open_span_evicted=lambda key, info: evicted_events.append((key, info)),
     )
     app = _build_test_app(plugins=[plugin])
 
@@ -188,8 +191,12 @@ def test_http_span_uses_route_template_name_records_500_exception_and_detaches_o
 
     req_one = Request.from_parts("GET", "/api/items/1")
     req_two = Request.from_parts("GET", "/api/items/2")
+    assert req_one.request_id != req_two.request_id
     plugin._open_request_span(req_one)
     plugin._open_request_span(req_two)
+    assert len(evicted_events) == 1
+    assert evicted_events[0][0] == id(req_one)
+    assert evicted_events[0][1].request_id == req_one.request_id
     close_hook = plugin._make_before_send_hook()
     close_hook(Response(status=200, body=b"{}", headers=[], request_id=req_two.request_id), req_two)
     assert trace.get_current_span() is trace.INVALID_SPAN
@@ -211,12 +218,14 @@ def test_mcp_hooks_wrap_tool_execution(memory_runtime: runtime.ObservabilityRunt
     assert tool.attributes["goe.mcp.tool_name"] == "get_command_execution"
 
 
-def test_mcp_hook_records_failure_and_supports_stateless_native_request(
+def test_mcp_hook_records_failure_and_supports_native_request_state(
     memory_runtime: runtime.ObservabilityRuntime,
 ) -> None:
-    """Verify after_mcp_tool_call marks ERROR on exception even when request lacks a .state attribute."""
+    """Verify after_mcp_tool_call stores span on native Request.state dict, cleans it up, and marks ERROR."""
     native_request = Request.from_parts("POST", "/mcp")
+    assert isinstance(native_request.state, dict)
     before_mcp_tool_call("execute_offload", {}, native_request)
+    assert "goe_mcp_tool_span" in native_request.state
     after_mcp_tool_call(
         "execute_offload",
         {},
@@ -225,6 +234,7 @@ def test_mcp_hook_records_failure_and_supports_stateless_native_request(
         exception=RuntimeError("denied"),
         duration=0.02,
     )
+    assert "goe_mcp_tool_span" not in native_request.state
     tool = next(span for span in memory_runtime.get_finished_spans() if span.name == "goe.mcp.tool.execute_offload")
     assert tool.status.status_code == StatusCode.ERROR
     assert tool.attributes["goe.mcp.duration_s"] == 0.02
@@ -326,6 +336,7 @@ def test_security_config_and_plugin_iap_verification() -> None:
     assert stub_once.call_count == 1
     assert stub_once.thread_ids == [stub_once.thread_ids[0]]
     assert stub_once.thread_ids[0] != loop_thread_id
+    assert not hasattr(security_module, "_REQUEST_IDENTITY")
 
 
 @pytest.mark.parametrize(
