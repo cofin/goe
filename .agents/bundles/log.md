@@ -1,8 +1,12 @@
 # Change Log
 
-- 2026-12-02 `sync`: Closed 0 task(s), recorded 25 commit(s), freed 0 claim(s), updated 1 file(s).
-
 This file records significant lifecycle operations, structural additions, and major evolutions to the GOE knowledge bundle.
+
+## 2027-01-01
+
+- **archive — Vertebra Platform Cutover and Standalone Packaging (`vertebra-platform-cutover`, 31 tasks, `930a484..f8cc78a`, verified at `cf06ea5`)**:
+  - Captured durable architecture, storage, driver, listener, packaging, and boundary knowledge into `product/{product,product-guidelines,tech-stack}.md`, `knowledge/listener/{index,rest-api,worker-and-redis}.md`, `knowledge/storage/{gcs,s3,azure-blob,hdfs}.md`, `knowledge/frontends/{oracle,sqlserver}.md`, `knowledge/backends/{bigquery,synapse}.md`, `knowledge/transport/{duckdb,spark-dataproc,staging-serialization}.md`, `knowledge/decisions/adr-003-staged-offload-pipeline-and-oracle-durable-listener.md`, `knowledge/operations/{cli-tools,cloud-run-deployment,database-installation,observability,offload-home}.md`, `knowledge/gotchas/runtime-and-adapter-gotchas.md`, `.agents/skills/**`, `.agents/agents/**`, and `AGENTS.md`.
+  - Removed completed `.agents/bundles/specs/vertebra-platform-cutover/` directory and updated `.agents/bundles/specs/index.md`.
 
 ## 2026-12-31
 
@@ -14,8 +18,9 @@ This file records significant lifecycle operations, structural additions, and ma
 ## 2026-12-02
 
 - **plan — Vertebra Platform Cutover and Standalone Packaging (`vertebra-platform-cutover`, 31 tasks)**:
-  - Authored [Vertebra Platform Cutover and Standalone Packaging](specs/vertebra-platform-cutover/spec.md) and 31 task worksheets (`t01`–`t31`) for `vertebra-core>=0.8.0`, `uv_build`, and `a-scie/jump` (`v1.13.0`).
+  - Authored `vertebra-platform-cutover` specification and 31 task worksheets (`t01`–`t31`) for `vertebra-core>=0.8.0`, `uv_build`, and `a-scie/jump` (`v1.13.0`).
   - Covers `SyncObjectStore`, pure-Rust Oracle TTC + PL/SQL UDTs, MSSQL TDS, DuckDB 2.0, BigQuery Arrow, `GOE_QUEUE_*`, `shm://` `AsyncCacheStore`, and `AgentPlugin` MCP `2026-07-28`.
+- **sync (`2026-12-02`)**: Closed 0 task(s), recorded 25 commit(s), freed 0 claim(s), updated 1 file(s).
 
 ## 2026-11-01
 

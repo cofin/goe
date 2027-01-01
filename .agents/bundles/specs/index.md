@@ -1,6 +1,6 @@
 # Specifications Registry
 
-This directory contains specifications and task worksheets for active and planned work streams in Flow. Completed flows are contracted and archived into [Knowledge](../knowledge/index.md) and recorded in [Change Log](../log.md).
+This directory contains specifications and task worksheets for active and planned work streams in Flow. Completed flows are archived into [Knowledge](../knowledge/index.md) and recorded in [Change Log](../log.md).
 
 ## Active & Planned Flows
 
@@ -8,7 +8,14 @@ None.
 
 ## Archived Flows & Roadmaps
 
-All previous flows have completed full verification and code review gates and have been synthesized into `.agents/bundles/knowledge/`:
+All previous flows have completed verification and review checks and have been synthesized into `.agents/bundles/knowledge/`:
+
+- **Vertebra Platform Cutover and Standalone Packaging (`vertebra-platform-cutover`, 31 tasks, PR #21)**:
+  - Phase 1: `uv_build` Backend, `vertebra-core>=0.9.0` Companion Wheels, `SyncGcpTokenCache`, and `StagingStorageService` on `SyncObjectStore` (`t01`–`t03`)
+  - Phase 2: Pure-Rust Oracle TTC Pooling, Server-Side PL/SQL UDTs & `VTBARROW`, Pure-Rust MSSQL/Synapse TDS, `SyncDuckDBClient`, and BigQuery `SyncBigQueryClient` Arrow Ingest/Reads (`t04`–`t10`)
+  - Phase 3: Native `Vertebra` Listener, `shm://` `AsyncCacheStore`, `GOE_QUEUE_*` Oracle Queue Stores + `QueuePlugin`/`GOEWorkerRunner`, `AgentPlugin` MCP `2026-07-28` + `ConfirmationGate`, `vtb` CLI, and `retired-sdk-boundary` (`t11`–`t21`)
+  - Phase 4: Standalone `a-scie/jump` (`v1.13.0`) Builder (`tools/build_scie.py`), CI/Release/Cloud Run Updates, and OKF/Skill Alignment (`t22`–`t31`)
+  - *Synthesized into*: [Technology Stack](../product/tech-stack.md), [Listener REST API & MCP](../knowledge/listener/rest-api.md), [Durable Queue & SHM Cache](../knowledge/listener/worker-and-redis.md), [ADR-003](../knowledge/decisions/adr-003-staged-offload-pipeline-and-oracle-durable-listener.md), [GCS](../knowledge/storage/gcs.md), [S3](../knowledge/storage/s3.md), [Azure Blob](../knowledge/storage/azure-blob.md), [Oracle Frontend](../knowledge/frontends/oracle.md), [SQL Server Frontend](../knowledge/frontends/sqlserver.md), [BigQuery](../knowledge/backends/bigquery.md), [Azure Synapse](../knowledge/backends/synapse.md), [DuckDB 2.0 Transport](../knowledge/transport/duckdb.md), [Staging Serialization](../knowledge/transport/staging-serialization.md), [Cloud Run Deployment](../knowledge/operations/cloud-run-deployment.md), [Observability](../knowledge/operations/observability.md), [Runtime & Adapter Gotchas](../knowledge/gotchas/runtime-and-adapter-gotchas.md).
 
 - **Native Litestar-MCP GOE Listener Overhaul (`litestar_mcp_listener_overhaul_20261029`, 10 tasks)**:
   - Phase 1: Packaging, `ListenerSettings`, and Native `LitestarMCP` Foundation (`Tasks 1.1–1.2`)
@@ -101,5 +108,3 @@ All previous flows have completed full verification and code review gates and ha
   - *Synthesized into*: [Patterns](../knowledge/patterns/index.md), [Workflow](../knowledge/workflow.md), [Listener](../knowledge/listener/index.md).
 - **SPDX Copyright & License Header Migration (`spdx_copyright_migration_20260826`)**:
   - Chapters 1–4: Standardized all codebase copyright/license headers to 2-line SPDX headers with Ruff `CPY001` continuous lint enforcement.
-
-- [Vertebra Platform Cutover and Standalone Packaging](vertebra-platform-cutover/spec.md) (`completed`)
