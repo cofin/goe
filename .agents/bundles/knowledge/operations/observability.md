@@ -1,7 +1,10 @@
 ---
 type: concept
 title: OpenTelemetry Observability, Step Spans, Metrics & Log Correlation
-description: Zero-cost-by-default OpenTelemetry architecture, ObservabilitySettings, ExecutionId-to-W3C context bridge, OTLP/GCP Telemetry API exporters, native Vertebra TelemetryPlugin, and structured log correlation.
+description: Zero-cost-by-default OpenTelemetry architecture,
+  ObservabilitySettings, ExecutionId-to-W3C context bridge, OTLP/GCP Telemetry
+  API exporters, native Vertebra TelemetryPlugin, and structured log
+  correlation.
 status: stable
 tags:
   - reference
@@ -20,16 +23,16 @@ verified:
     commit: 930a484
 sources:
   - id: otel-runtime
-    resource: src/goe/observability/runtime.py::ObservabilityRuntime
+    resource: repo:src/goe/observability/runtime.py::ObservabilityRuntime
     title: Zero-Overhead Default OpenTelemetry Runtime
   - id: otel-ctx
-    resource: src/goe/observability/context.py::bind_execution_context
+    resource: repo:src/goe/observability/context.py::bind_execution_context
     title: ExecutionId to W3C Traceparent and Baggage Bridge
   - id: otel-spans
-    resource: src/goe/observability/spans.py::traced_step
+    resource: repo:src/goe/observability/spans.py::traced_step
     title: Orchestration Command and Step Span Decorators
   - id: listener-tel
-    resource: src/goe/listener/telemetry.py::build_listener_otel_plugin
+    resource: repo:src/goe/listener/telemetry.py::build_listener_otel_plugin
     title: Listener TelemetryPlugin and MCP Span Hooks
 ---
 

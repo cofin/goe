@@ -8,9 +8,9 @@ All column conversions route through `ColumnSpec` and `TYPE_REGISTRY`; unconstra
 
 Backend DDL/load mutations (`create_table`, `drop_table`, `add_columns`, `load_table_from_uri`, `insert_into_final_table`) invalidate `CachedBackendCatalog` for `(db_name, table_name)` immediately.
 
-## `DPL-03`: Keyless GCP ADC & Explicit `gcsfs` Token Passing
+## `DPL-03`: Keyless GCP ADC & Shared `SyncGcpTokenCache`
 
-All GCP clients (`bigquery.Client`, `storage.Client`, `kms.KeyManagementServiceClient`, `fsspec.filesystem('gs', token=bundle.credentials)`) obtain credentials from `resolve_gcp_credentials` (`src/goe/config/gcp_credentials.py`); never pass `token=None` to `gcsfs` or confuse `GOOGLE_DATAPROC_SERVICE_ACCOUNT` (workload SA) with `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT` (caller impersonation).
+All GCP clients (`bigquery.Client`, `kms.KeyManagementServiceClient`, `vertebra._bigquery.SyncBigQueryClient`, `vertebra.storage.SyncObjectStore`, and `SyncGcsBearerSecretProvider`) obtain credentials and bearer tokens from `build_gcp_token_cache` / `build_gcp_auth_options` / `resolve_gcp_credentials` (`src/goe/config/gcp_credentials.py`); never introduce retired `google.cloud.storage` or `gcsfs` imports or confuse `GOOGLE_DATAPROC_SERVICE_ACCOUNT` (workload SA) with `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT` (caller impersonation).
 
 ## `DPL-04`: DuckDB 2.0 Cgroup Clamping, Optional `httpfs` & SCN Invariant
 
@@ -22,4 +22,4 @@ Changes to `canonical_columns_to_arrow_schema` / `ArrowParquetStagingWriter` (`s
 
 ## `DPL-06`: Optional Backend Dependency Guards (`import_optional_dependency`)
 
-Modules for optional extras (`snowflake-connector-python`, `better_impyla`, `requests_kerberos`, `azure.core.exceptions.ResourceNotFoundError`) guard imports via `import_optional_dependency` so `uv sync --dev --locked` (without `--all-extras`) passes unit tests.
+Modules for optional extras (`snowflake-connector-python`, `impyla`, `requests_kerberos`, `hdfs`, `vertebra-core[mssql]`) guard imports via `import_optional_dependency` or top-level `try ... except ModuleNotFoundError` so `uv sync --dev --locked` (without `--all-extras`) passes unit tests.

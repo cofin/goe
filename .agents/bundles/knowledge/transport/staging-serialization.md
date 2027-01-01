@@ -1,7 +1,10 @@
 ---
 type: concept
 title: Staging Serialization & Encoders
-description: OracleArrowStreamExtractor over VTBARROW query_arrow and fetch_df_batches, ArrowParquetStagingWriter streaming via SyncDuckDBClient.load_from_arrow, ArrowAvroStagingWriter, and Parquet/Avro staging file contracts.
+description: OracleArrowStreamExtractor over VTBARROW query_arrow and
+  fetch_df_batches, ArrowParquetStagingWriter streaming via
+  SyncDuckDBClient.load_from_arrow, ArrowAvroStagingWriter, and Parquet/Avro
+  staging file contracts.
 status: stable
 tags:
   - transport
@@ -20,16 +23,16 @@ verified:
     commit: 930a484
 sources:
   - id: arrow-writers
-    resource: src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter
+    resource: repo:src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter
     title: Streaming Arrow-to-Parquet Staging Writer
   - id: arrow-extractor
-    resource: src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor
+    resource: repo:src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor
     title: Lazy Oracle Arrow Stream Extractor
   - id: parquet-writer
-    resource: src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter
+    resource: repo:src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter
     title: DuckDB Parquet COPY Writer and Manifest Verifier
   - id: staging-file
-    resource: src/goe/offload/staging/staging_file.py::OffloadStagingFileInterface
+    resource: repo:src/goe/offload/staging/staging_file.py::OffloadStagingFileInterface
     title: Abstract Staging File Schema Contract
 ---
 

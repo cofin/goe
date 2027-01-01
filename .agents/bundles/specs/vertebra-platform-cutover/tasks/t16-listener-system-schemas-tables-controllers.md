@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t16"
 chapter_id: null
 title: "Migrate System, Schemas, and Tables Controllers"
-description: "Migrate SystemController, SchemasController, and TablesController from litestar/litestar_mcp to native vertebra routing/DI and vertebra.agent.mcp decorators, adding invalidate_listener_cache."
+description: "Migrate SystemController, SchemasController, and TablesController
+  from litestar/litestar_mcp to native vertebra routing/DI and
+  vertebra.agent.mcp decorators, adding invalidate_listener_cache."
 worksheet_format: compact
 status: stable
 state: completed
@@ -34,13 +36,13 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: sys-ctrl
-    resource: "src/goe/listener/controllers/system.py::SystemController"
+    resource: "repo:src/goe/listener/controllers/system.py::SystemController"
     title: "Listener System Health, Connectivity, and Config Controller"
   - id: sch-ctrl
-    resource: "src/goe/listener/controllers/schemas.py::SchemasController"
+    resource: "repo:src/goe/listener/controllers/schemas.py::SchemasController"
     title: "Listener Offloadable Schemas Controller"
   - id: tbl-ctrl
-    resource: "src/goe/listener/controllers/tables.py::TablesController"
+    resource: "repo:src/goe/listener/controllers/tables.py::TablesController"
     title: "Listener Table Metadata, Drift, and Status Controller"
 tags:
   - listener

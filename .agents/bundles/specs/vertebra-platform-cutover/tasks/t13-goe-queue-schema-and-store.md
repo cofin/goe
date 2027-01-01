@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t13"
 chapter_id: null
 title: "Implement GOE_QUEUE Schema and Oracle Queue Stores"
-description: "Replace GOE_LISTENER_JOBS with GOE_QUEUE_JOBS, GOE_QUEUE_LEASES, and GOE_QUEUE_UNIQUE_KEYS and implement GOEOracleQueueStore and GOEAsyncOracleQueueStore."
+description: "Replace GOE_LISTENER_JOBS with GOE_QUEUE_JOBS, GOE_QUEUE_LEASES,
+  and GOE_QUEUE_UNIQUE_KEYS and implement GOEOracleQueueStore and
+  GOEAsyncOracleQueueStore."
 worksheet_format: compact
 status: stable
 state: completed
@@ -35,7 +37,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-store
-    resource: "src/goe/listener/jobs/store.py::create_job_store"
+    resource: "repo:src/goe/listener/jobs/store.py::create_job_store"
     title: "Oracle Durable Job Queue Store"
 tags:
   - listener

@@ -18,7 +18,7 @@ disable-model-invocation: false
 ## Workflow
 
 1. **Ground in Domain Seams & Knowledge**:
-   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.2 chapters before editing production modules:
+   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.3 chapters before editing production modules:
 - [Listener REST API & MCP Architecture](../../bundles/knowledge/listener/rest-api.md)
 - [Listener Durable Job Queue & Shared-Memory Caching](../../bundles/knowledge/listener/worker-and-redis.md)
 - [OpenTelemetry Observability](../../bundles/knowledge/operations/observability.md)

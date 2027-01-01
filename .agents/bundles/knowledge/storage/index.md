@@ -1,8 +1,3 @@
----
-title: Multi-Cloud Storage Abstraction
-description: Unified DFS abstraction layer supporting GCS, S3, Azure Blob / ADLS Gen2, and HDFS
----
-
 # Multi-Cloud Storage Abstraction
 
 The GOE filesystem abstraction layer (`src/goe/filesystem/`) provides a unified object-oriented interface (`GOEDfs`) for multi-cloud and on-premises storage operations.

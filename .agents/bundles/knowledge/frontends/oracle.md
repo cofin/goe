@@ -1,7 +1,10 @@
 ---
 type: concept
 title: Oracle Database Frontend Adapter
-description: Pooled Vertebra SQLSpec OracleDatabaseRegistry over pure-Rust TTC with oracledb Thick and proxy fallback, server-side PL/SQL UDT blocks in OracleRepositoryService, VTBARROW query_arrow extraction, OracleCatalogService, FrontendCatalogCache, and DialectSqlEngine.
+description: Pooled Vertebra SQLSpec OracleDatabaseRegistry over pure-Rust TTC
+  with oracledb Thick and proxy fallback, server-side PL/SQL UDT blocks in
+  OracleRepositoryService, VTBARROW query_arrow extraction,
+  OracleCatalogService, FrontendCatalogCache, and DialectSqlEngine.
 status: stable
 tags:
   - frontends
@@ -19,19 +22,19 @@ verified:
     commit: 930a484
 sources:
   - id: ora-registry
-    resource: src/goe/persistence/registry.py::OracleDatabaseRegistry
+    resource: repo:src/goe/persistence/registry.py::OracleDatabaseRegistry
     title: Pooled Vertebra SQLSpec Oracle Database Registry
   - id: ora-catalog
-    resource: src/goe/offload/oracle/catalog.py::OracleCatalogService
+    resource: repo:src/goe/offload/oracle/catalog.py::OracleCatalogService
     title: Consolidated Oracle Catalog Snapshot Service
   - id: ora-repo
-    resource: src/goe/persistence/oracle/oracle_repository.py::OracleRepositoryService
+    resource: repo:src/goe/persistence/oracle/oracle_repository.py::OracleRepositoryService
     title: Oracle Repository Service and PL/SQL Wrapper
   - id: arrow-extractor
-    resource: src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor
+    resource: repo:src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor
     title: VTBARROW and Arrow Batch Extractor
   - id: dialect-engine
-    resource: src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
+    resource: repo:src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
     title: Multi-Dialect SQLGlot AST Engine
 ---
 

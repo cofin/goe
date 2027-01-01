@@ -1,8 +1,3 @@
----
-title: Frontend RDBMS Adapters
-description: Database connection lifecycle, catalog metadata, partitioning, and SQL dialects for source RDBMS
----
-
 # Frontend RDBMS Adapters
 
 This section documents the frontend database adapters supported by GOE.

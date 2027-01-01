@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t09"
 chapter_id: null
 title: "Migrate Validation Diff, Report, and Connect"
-description: "Migrate diff_rows_in_duckdb, StatusReportService._aggregate_in_duckdb, and ConnectRunner._probe_duckdb_transport onto vertebra._duckdb.SyncDuckDBClient."
+description: "Migrate diff_rows_in_duckdb,
+  StatusReportService._aggregate_in_duckdb, and
+  ConnectRunner._probe_duckdb_transport onto vertebra._duckdb.SyncDuckDBClient."
 worksheet_format: compact
 status: stable
 state: completed
@@ -37,13 +39,13 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: val-diff
-    resource: "src/goe/offload/offload_validation.py::diff_rows_in_duckdb"
+    resource: "repo:src/goe/offload/offload_validation.py::diff_rows_in_duckdb"
     title: "In-Memory DuckDB EXCEPT Row Differ"
   - id: report-svc
-    resource: "src/goe/report/service.py::StatusReportService"
+    resource: "repo:src/goe/report/service.py::StatusReportService"
     title: "Offload Status Report Rollup Service"
   - id: connect-runner
-    resource: "src/goe/connect/runner.py::ConnectRunner"
+    resource: "repo:src/goe/connect/runner.py::ConnectRunner"
     title: "Parallel Connectivity Probe Runner"
 tags:
   - duckdb

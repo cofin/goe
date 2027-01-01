@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Microsoft SQL Server Frontend Adapter
-description: Pure-Rust Vertebra SQLSpec MSSQLSyncConfig (TDS 7.4), named catalog SQL, MssqlTableCatalogSnapshot, FrontendCatalogCache, select_to_arrow, and ColumnSpec type mapping for SQL Server.
+description: Pure-Rust Vertebra SQLSpec MSSQLSyncConfig (TDS 7.4), named catalog
+  SQL, MssqlTableCatalogSnapshot, FrontendCatalogCache, select_to_arrow, and
+  ColumnSpec type mapping for SQL Server.
 status: stable
 tags:
   - frontends
@@ -19,13 +21,13 @@ verified:
     commit: 930a484
 sources:
   - id: mssql-api
-    resource: src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi
+    resource: repo:src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi
     title: SQL Server Frontend API over Vertebra MSSQLSyncConfig
   - id: mssql-table
-    resource: src/goe/offload/microsoft/mssql_offload_source_table.py::MSSQLSourceTable
+    resource: repo:src/goe/offload/microsoft/mssql_offload_source_table.py::MSSQLSourceTable
     title: SQL Server Offload Source Table
   - id: column-spec
-    resource: src/goe/offload/schema/column_spec.py::ColumnSpec
+    resource: repo:src/goe/offload/schema/column_spec.py::ColumnSpec
     title: Canonical ColumnSpec with MSSQL Dialect Support
 ---
 

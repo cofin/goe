@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t02"
 chapter_id: null
 title: "Add Google Cloud Token Cache and Log Streaming"
-description: "Add SyncGcpTokenCache helpers in gcp_credentials.py and migrate GOELogFileHandle remote URI streaming onto vertebra.storage.SyncObjectStore.open_writer."
+description: "Add SyncGcpTokenCache helpers in gcp_credentials.py and migrate
+  GOELogFileHandle remote URI streaming onto
+  vertebra.storage.SyncObjectStore.open_writer."
 worksheet_format: compact
 status: stable
 state: completed
@@ -33,10 +35,10 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: gcp-creds
-    resource: "src/goe/config/gcp_credentials.py::resolve_gcp_credentials"
+    resource: "repo:src/goe/config/gcp_credentials.py::resolve_gcp_credentials"
     title: "Unified Google Cloud Credential Resolver"
   - id: log-fh
-    resource: "src/goe/util/goe_log_fh.py::GOELogFileHandle"
+    resource: "repo:src/goe/util/goe_log_fh.py::GOELogFileHandle"
     title: "Filesystem and Cloud Log File Handle"
 tags:
   - storage

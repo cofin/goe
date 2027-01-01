@@ -9,21 +9,21 @@ tags:
   - rich-click
   - entrypoints
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: cli-lazy
-    resource: src/goe/cli/_lazy.py::bind_lazy_imports
+    resource: repo:src/goe/cli/_lazy.py::bind_lazy_imports
     title: Zero-Type-Loss Lazy Import Binder
   - id: cli-cfg
-    resource: src/goe/cli/config.py::configure_rich_click
+    resource: repo:src/goe/cli/config.py::configure_cli
     title: Borderless Rich-Click Global Configuration
   - id: cli-common
-    resource: src/goe/cli/common.py::common_options
+    resource: repo:src/goe/cli/common.py::common_options
     title: Shared Click Option Decorator
 ---
 
@@ -31,7 +31,7 @@ sources:
 
 <!-- truth: start -->
 - `src/goe/cli/_lazy.py` (`resolve_lazy_attribute` + `bind_lazy_imports`) keeps `goe --help` startup at ~170ms while preserving static types under `if TYPE_CHECKING:` and honoring `@patch` mocks already present in `module.__dict__`.[^cli-lazy]
-- `configure_rich_click()` (`src/goe/cli/config.py`) passes `command_groups` and `option_groups` into `RichHelpConfiguration(...)` and calls `.dump_to_globals()` for `rich-click` 1.9+ compatibility.[^cli-cfg]
+- `configure_cli()` (`src/goe/cli/config.py`) passes `command_groups` and `option_groups` into `RichHelpConfiguration(...)` and calls `.dump_to_globals()` for `rich-click` 1.9+ compatibility.[^cli-cfg]
 - Keep `from goe.cli.main import cli, main` eager in `src/goe/cli/__init__.py` so `goe.cli.main` submodule resolution never collides with lazy `__getattr__`.[^cli-common]
 <!-- truth: end -->
 
@@ -47,15 +47,15 @@ sources:
   - `goe sync` — Schema drift analysis and DDL synchronization (`orchestration_repo_client_factory` + `run_schema_sync` + `try ... finally` cleanup + exit code propagation).
   - `goe report` — Offload status reporting (`default="text"` and `default="summary"` preserved via `ParameterSource.DEFAULT`, plus hidden `-d/--demo`).
   - `goe logmgr` — Log rotation and retention management (falls back to `LOG_MV_MINS` env var when `--min-age-minutes` is omitted).
-  - `goe listener` — Litestar/Vertebra ASGI listener server and durable job worker (`invoke_without_command=True` so bare `goe listener` starts the server by default and forwards group-level flags via `ctx.obj`, alongside `goe listener start` with `--worker-only`, `--topology`, `--threads`, and `--drain-timeout`, plus `goe listener status`). Validates the Vertebra ASGI runtime via `verify_vertebra_runtime_gate()` before launching `build_vertebra_command()`.
+  - `goe listener` — Native Vertebra listener server, durable job worker, and MCP transport group (`invoke_without_command=True` so bare `goe listener` starts the server by default, alongside `goe listener start`, `goe listener worker`, `goe listener status`, and `goe listener mcp {stdio,bridge,inspect}`). Validates the Vertebra runtime via `verify_listener_runtime()` (`src/goe/listener/runtime.py`) before launching `build_server_launch_command()` or `build_worker_launch_command()`.
 
 - **Zero-Type-Loss Lazy Subcommand Bindings**: `src/goe/cli/_lazy.py` provides `resolve_lazy_attribute` and `bind_lazy_imports`. Subcommand modules (`src/goe/cli/commands/*.py`) and `src/goe/cli/common.py` declare heavy backend imports inside a module-level `if TYPE_CHECKING:` block, expose PEP 562 `__getattr__` backed by `_LAZY_IMPORTS`, and call `bind_lazy_imports(__name__, _LAZY_IMPORTS)` at callback entry. This keeps CLI help/menu rendering at ~170 ms (zero heavy backend imports) while preserving 100% of `mypy`/`pyright` static type hints at call sites (`LOAD_GLOBAL`), zero nested imports (`PLC0415`), and 100% `@patch("goe.cli.commands.<cmd>.<symbol>")` compatibility.
   - Note: Keep `from goe.cli.main import cli, main` eager in `src/goe/cli/__init__.py` because `goe.cli.main` is lightweight (<3 ms) and lazy attribute resolution on `goe.cli` would collide with the `goe.cli.main` submodule attribute.
-  - Transitive import decoupling in `src/goe/listener/utils/__init__.py` (`orchestrate` resolved lazily) and `src/goe/util/goe_log_fh.py` (`GCS_MIN_BLOCK_SIZE` resolved lazily on `gs://` paths) prevents `offload_messages.py` from eagerly pulling `litestar`, `numpy`, or `gcsfs` into non-Listener CLI commands.
+  - Transitive import decoupling in `src/goe/listener/utils/__init__.py` and `src/goe/util/goe_log_fh.py` prevents `offload_messages.py` from eagerly pulling listener, `numpy`, or cloud storage runtimes into unrelated CLI commands.
 
 ## No Wrapper Scripts
 
-The `goe` console script is the only CLI entrypoint. The legacy `bin/` delegators were deleted in PRD 1 Chapter 1.1; packaging (`Makefile` `target`), Cloud Run (`docs/google_cloud_run/goe.sh`), and docs invoke `goe <subcommand>` directly.
+The `goe` console script is the only CLI entrypoint. Packaging (`Makefile` `build` / `build-onefile`), Cloud Run (`docs/google_cloud_run/Dockerfile`), and docs invoke `goe <subcommand>` directly.
 
 ## Idiomatic Code Patterns & Architecture Seams
 
@@ -96,5 +96,5 @@ for group in click.rich_click.OPTION_GROUPS["goe offload"]:
 4. **Environment Variable Fallback with `default=None`**: When a CLI option provides an environment variable fallback (e.g. `LOG_MV_MINS` in `goe logmgr`), the Click option default must be `default=None` so the CLI parser can distinguish between an omitted option and an explicit argument.
 
 [^cli-lazy]: `src/goe/cli/_lazy.py::bind_lazy_imports` — Zero-Type-Loss Lazy Import Binder.
-[^cli-cfg]: `src/goe/cli/config.py::configure_rich_click` — Borderless Rich-Click Global Configuration.
+[^cli-cfg]: `src/goe/cli/config.py::configure_cli` — Borderless Rich-Click Global Configuration.
 [^cli-common]: `src/goe/cli/common.py::common_options` — Shared Click Option Decorator.

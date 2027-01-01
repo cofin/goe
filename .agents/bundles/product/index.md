@@ -1,8 +1,3 @@
----
-title: "Product Overview"
-description: "High-level product goals, operational guidelines, and technology stack for the Gluent Offload Engine (GOE)."
----
-
 # Product Overview
 
 This section defines the product goals, engineering guidelines, and technology stack for the Gluent Offload Engine (GOE).

@@ -9,7 +9,7 @@
 | Declarative Settings & Options | `src/goe/config/settings.py::GOESettings` | In-process | `tests/unit/config/test_settings.py` |
 | Option Registry & Structs | `src/goe/config/options.py::OffloadOperationOptions` | In-process | `tests/unit/config/` |
 | Rich-Click CLI & Lazy Binding | `src/goe/cli/_lazy.py::bind_lazy_imports` | In-process | `tests/unit/cli/` |
-| Architecture Gate | `tools/verify_architecture.py::verify_architecture` | Static Validation | `tests/unit/` |
+| Architecture Check | `tools/verify_architecture.py::scan_paths` | Static Validation | `tests/unit/tools/test_verify_architecture.py` |
 
 ## Domain Invariants (`ORCH`)
 

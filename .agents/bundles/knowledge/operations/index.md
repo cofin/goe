@@ -1,8 +1,3 @@
----
-title: Operations & Tooling
-description: CLI entrypoints, runtime layout, environment configuration, OpenTelemetry observability, database installation, and container deployment
----
-
 # Operations & Tooling
 
 This section documents operational workflows, CLI utilities, runtime directory layout, configuration management, OpenTelemetry observability, and deployment architectures.

@@ -1,7 +1,10 @@
 ---
 type: decision
-title: "ADR-003: Staged OffloadPipeline, Native Vertebra Listener & Oracle Durable Job Queue"
-description: Decompose offload orchestration into a staged immutable OffloadPipeline and run the REST and MCP Listener on native Vertebra with an Oracle durable job queue.
+title: "ADR-003: Staged OffloadPipeline, Native Vertebra Listener & Oracle
+  Durable Job Queue"
+description: Decompose offload orchestration into a staged immutable
+  OffloadPipeline and run the REST and MCP Listener on native Vertebra with an
+  Oracle durable job queue.
 status: stable
 tags:
   - decision
@@ -19,22 +22,22 @@ verified:
     commit: 930a484
 sources:
   - id: pipeline
-    resource: src/goe/orchestration/pipeline.py::OffloadPipeline
+    resource: repo:src/goe/orchestration/pipeline.py::OffloadPipeline
     title: Staged Offload Pipeline
   - id: job-store
-    resource: src/goe/listener/jobs/store.py::GOEOracleQueueStore
+    resource: repo:src/goe/listener/jobs/store.py::GOEOracleQueueStore
     title: Oracle Durable Listener Job Store
   - id: job-worker
-    resource: src/goe/listener/jobs/worker.py::GOEWorkerRunner
+    resource: repo:src/goe/listener/jobs/worker.py::GOEWorkerRunner
     title: Vertebra QueueService and Multi-Lane WorkerRunner
   - id: listener-runtime
-    resource: src/goe/listener/runtime.py::verify_listener_runtime
+    resource: repo:src/goe/listener/runtime.py::verify_listener_runtime
     title: Vertebra Listener Runtime Verification and Command Builders
   - id: listener-mcp
-    resource: src/goe/listener/mcp.py::build_agent_plugin
+    resource: repo:src/goe/listener/mcp.py::build_agent_plugin
     title: Native Vertebra AgentPlugin MCP Configuration and ConfirmationGate
   - id: listener-tel
-    resource: src/goe/listener/telemetry.py::build_listener_otel_plugin
+    resource: repo:src/goe/listener/telemetry.py::build_listener_otel_plugin
     title: Listener TelemetryPlugin and MCP Span Hooks
 ---
 

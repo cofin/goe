@@ -1,7 +1,8 @@
 ---
 type: architecture
 title: Offload Execution Lifecycle
-description: Detailed operational phases of the data offloading algorithm from pre-flight checks to verification.
+description: Detailed operational phases of the data offloading algorithm from
+  pre-flight checks to verification.
 status: stable
 tags:
   - architecture
@@ -9,29 +10,29 @@ tags:
   - lifecycle
   - phases
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: pipeline
-    resource: src/goe/orchestration/pipeline.py::OffloadPipeline
+    resource: repo:src/goe/orchestration/pipeline.py::OffloadPipeline
     title: Staged Offload Pipeline Orchestrator
   - id: boundary
-    resource: src/goe/orchestration/stages/boundary.py::BoundaryStage
+    resource: repo:src/goe/orchestration/stages/boundary.py::BoundaryResolutionStage
     title: Partition and Predicate Boundary Stage
   - id: executor
-    resource: src/goe/orchestration/stages/executor.py::OffloadPlanExecutor
+    resource: repo:src/goe/orchestration/stages/executor.py::OffloadPlanExecutor
     title: Stateless Offload Plan Executor
 ---
 
 # Offload Execution Lifecycle
 
 <!-- truth: start -->
-- Every offload executes through the 4-stage `OffloadPipeline`: `DiscoveryStage -> BoundaryStage -> PlanResolutionStage -> OffloadPlanExecutor`.[^pipeline]
-- `BoundaryStage` (`src/goe/orchestration/stages/boundary.py`) resolves IPA `RANGE`/`LIST`, `PBO`, and `RBO` (`100:0`/`90:10`) rules into an immutable `BoundaryResult`.[^boundary]
+- Every offload executes through the 4-stage `OffloadPipeline`: `DiscoveryStage -> BoundaryResolutionStage -> PlanResolutionStage -> OffloadPlanExecutor`.[^pipeline]
+- `BoundaryResolutionStage` (`src/goe/orchestration/stages/boundary.py`) resolves IPA `RANGE`/`LIST`, `PBO`, and `RBO` (`100:0`/`90:10`) rules into an immutable `BoundaryResult`.[^boundary]
 - `OffloadPlanExecutor` (`src/goe/orchestration/stages/executor.py`) captures an Oracle `AS OF SCN` snapshot, executes staging transport, runs cast/row validation, loads the target table, saves `OffloadMetadata`, and runs `CrossDbValidator`.[^executor]
 <!-- truth: end -->
 
@@ -40,7 +41,7 @@ Data offloading in GOE executes through a stateless 4-stage pipeline (`OffloadPi
 ```
 Stage 1: DiscoveryStage (`src/goe/orchestration/stages/discovery.py`) -> DiscoveryResult
     │
-Stage 2: BoundaryStage (`src/goe/orchestration/stages/boundary.py`) -> BoundaryResult (STEP_FIND_OFFLOAD_DATA)
+Stage 2: BoundaryResolutionStage (`src/goe/orchestration/stages/boundary.py`) -> BoundaryResult (STEP_FIND_OFFLOAD_DATA)
     │
 Stage 3: PlanResolutionStage (`src/goe/orchestration/stages/plan_resolution.py`) -> OffloadPlan (STEP_ANALYZE_DATA_TYPES)
     │
@@ -57,7 +58,7 @@ Stage 4: OffloadPlanExecutor (`src/goe/orchestration/stages/executor.py`) -> Off
 1. **Component Version Verification**: Compares the Oracle PL/SQL package version (`OFFLOAD.VERSION`) against the local binary build hash.
 2. **Identifier Safety & Data Type Compatibility**: Validates database, schema, and table names against target platform limits and pre-scans source columns into an immutable `DiscoveryResult(FrozenBaseStruct)`.
 
-### Stage 2: Partition Boundary Calculation (`BoundaryStage`, `STEP_FIND_OFFLOAD_DATA`)
+### Stage 2: Partition Boundary Calculation (`BoundaryResolutionStage`, `STEP_FIND_OFFLOAD_DATA`)
 Implemented in `src/goe/orchestration/stages/boundary.py`:
 - **IPA `RANGE` (`RANGE_HIGH_VALUE`)**: Queries `ALL_TAB_PARTITIONS`, decodes partition high values, resolves the high-water mark (`OffloadBoundaryRule`), and separates offloaded vs append partitions.
 - **IPA `LIST` (`LIST_HIGH_VALUE`)**: Tracks offloaded list value sets and computes incremental partition chunks.
@@ -92,5 +93,5 @@ Implemented in `src/goe/orchestration/stages/boundary.py`:
    - `aggregate` mode: Executes deep aggregation checksums (`COUNT`, `SUM`, `MIN`, `MAX`) across source and target columns.
 
 [^pipeline]: `src/goe/orchestration/pipeline.py::OffloadPipeline` — Staged Offload Pipeline Orchestrator.
-[^boundary]: `src/goe/orchestration/stages/boundary.py::BoundaryStage` — Partition and Predicate Boundary Stage.
+[^boundary]: `src/goe/orchestration/stages/boundary.py::BoundaryResolutionStage` — Partition and Predicate Boundary Stage.
 [^executor]: `src/goe/orchestration/stages/executor.py::OffloadPlanExecutor` — Stateless Offload Plan Executor.

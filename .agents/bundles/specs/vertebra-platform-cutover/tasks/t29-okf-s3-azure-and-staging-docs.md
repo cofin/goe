@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t29"
 chapter_id: null
 title: "Sync S3, Azure Blob, and Staging Docs"
-description: "Update storage/s3.md, storage/azure-blob.md, and transport/staging-serialization.md for vertebra.storage.SyncObjectStore, oci:// and r2:// support, and ArrowParquetStagingWriter.load_from_arrow."
+description: "Update storage/s3.md, storage/azure-blob.md, and
+  transport/staging-serialization.md for vertebra.storage.SyncObjectStore,
+  oci:// and r2:// support, and ArrowParquetStagingWriter.load_from_arrow."
 worksheet_format: compact
 status: stable
 state: completed
@@ -34,10 +36,10 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: storage-service
-    resource: "src/goe/filesystem/storage_service.py::StagingStorageService"
+    resource: "repo:src/goe/filesystem/storage_service.py::StagingStorageService"
     title: "Multicloud Staging Storage Service"
   - id: arrow-writers
-    resource: "src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter"
+    resource: "repo:src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter"
     title: "Streaming Arrow-to-Parquet Staging Writer"
 tags:
   - docs

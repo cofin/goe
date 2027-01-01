@@ -1,7 +1,8 @@
 ---
 type: concept
 title: Configuration & Environment Variables
-description: Comprehensive inventory of GOE configuration parameters, defaults, and validation rules.
+description: Comprehensive inventory of GOE configuration parameters, defaults,
+  and validation rules.
 status: stable
 tags:
   - reference
@@ -16,10 +17,10 @@ verified:
     commit: 02b9409
 sources:
   - id: settings
-    resource: src/goe/config/settings.py::GOESettings
+    resource: repo:src/goe/config/settings.py::GOESettings
     title: Declarative GOESettings and 4-Tier dotenv Loader
   - id: listener-settings
-    resource: src/goe/listener/config/application.py::ListenerSettings
+    resource: repo:src/goe/listener/config/application.py::ListenerSettings
     title: Listener Application Settings
 ---
 

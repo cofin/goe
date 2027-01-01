@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t28"
 chapter_id: null
 title: "Sync BigQuery, Synapse, and DuckDB Docs"
-description: "Update backends/bigquery.md, backends/synapse.md, and transport/duckdb.md for SyncBigQueryClient Arrow ingest/reads, pure-Rust Synapse MSSQLSyncConfig, and SyncDuckDBClient."
+description: "Update backends/bigquery.md, backends/synapse.md, and
+  transport/duckdb.md for SyncBigQueryClient Arrow ingest/reads, pure-Rust
+  Synapse MSSQLSyncConfig, and SyncDuckDBClient."
 worksheet_format: compact
 status: stable
 state: completed
@@ -32,13 +34,14 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: bq-ingest
-    resource: "src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStreamStrategy"
+    resource: "repo:src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStream\
+      Strategy"
     title: "BigQuery Data Ingestion Strategies"
   - id: synapse-be
-    resource: "src/goe/offload/microsoft/synapse_backend_api.py::BackendSynapseApi"
+    resource: "repo:src/goe/offload/microsoft/synapse_backend_api.py::BackendSynapseApi"
     title: "Azure Synapse Backend API"
   - id: duckdb-engine
-    resource: "src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
+    resource: "repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
     title: "DuckDB 2.0 Session and Cloud Secret Engine"
 tags:
   - docs

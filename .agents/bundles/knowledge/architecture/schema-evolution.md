@@ -1,7 +1,8 @@
 ---
 type: architecture
 title: Schema Evolution & Synchronization
-description: Pure-value single-pass schema drift detection and DialectSqlEngine DDL generation via goe.sync.
+description: Pure-value single-pass schema drift detection and DialectSqlEngine
+  DDL generation via goe.sync.
 status: stable
 tags:
   - architecture
@@ -16,10 +17,10 @@ verified:
     commit: 02b9409
 sources:
   - id: sync-svc
-    resource: src/goe/sync/differ.py::SchemaSyncService
+    resource: repo:src/goe/sync/differ.py::SchemaSyncService
     title: Single-Pass Schema Drift Detection and Evolution Service
   - id: dialect-engine
-    resource: src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
+    resource: repo:src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
     title: Multi-Dialect SQLGlot DDL Compiler
 ---
 

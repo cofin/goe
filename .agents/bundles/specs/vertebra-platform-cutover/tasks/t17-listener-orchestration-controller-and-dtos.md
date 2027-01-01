@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t17"
 chapter_id: null
 title: "Migrate Orchestration Controller and Request Schemas"
-description: "Migrate OrchestrationController onto native vertebra routing and vertebra.agent.mcp, add present_table, set requires_confirmation=True on mutating tools, and update DTO schemas."
+description: "Migrate OrchestrationController onto native vertebra routing and
+  vertebra.agent.mcp, add present_table, set requires_confirmation=True on
+  mutating tools, and update DTO schemas."
 worksheet_format: compact
 status: stable
 state: completed
@@ -34,10 +36,11 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: orch-ctrl
-    resource: "src/goe/listener/controllers/orchestration.py::OrchestrationController"
+    resource: "repo:src/goe/listener/controllers/orchestration.py::OrchestrationCon\
+      troller"
     title: "Listener Orchestration REST and MCP Controller"
   - id: listener-schemas
-    resource: "src/goe/listener/schemas.py::OffloadOptions"
+    resource: "repo:src/goe/listener/schemas.py::OffloadOptions"
     title: "Listener FrozenBaseStruct Request and Response Schemas"
 tags:
   - listener

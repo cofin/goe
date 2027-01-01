@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t08"
 chapter_id: null
 title: "Stream Arrow Batches into DuckDB Parquet"
-description: "Migrate duckdb_transport.py, duckdb_availability.py, and ArrowParquetStagingWriter onto SyncDuckDBClient.load_from_arrow with empty-batch table creation and cleanup."
+description: "Migrate duckdb_transport.py, duckdb_availability.py, and
+  ArrowParquetStagingWriter onto SyncDuckDBClient.load_from_arrow with
+  empty-batch table creation and cleanup."
 worksheet_format: compact
 status: stable
 state: completed
@@ -36,10 +38,11 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: duckdb-transport
-    resource: "src/goe/offload/transport/duckdb_transport.py::OffloadTransportDuckDB"
+    resource: "repo:src/goe/offload/transport/duckdb_transport.py::OffloadTransport\
+      DuckDB"
     title: "DuckDB Offload Transport"
   - id: arrow-writers
-    resource: "src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter"
+    resource: "repo:src/goe/offload/staging/arrow_writers.py::ArrowParquetStagingWriter"
     title: "Streaming Arrow-to-Parquet Staging Writer"
 tags:
   - duckdb

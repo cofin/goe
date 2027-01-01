@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t05"
 chapter_id: null
 title: "Migrate Repository UDTs and VTBARROW Extractor"
-description: "Replace client-side Oracle UDT reflection in OracleRepositoryService with server-side PL/SQL blocks and add VTBARROW query_arrow support to OracleArrowStreamExtractor."
+description: "Replace client-side Oracle UDT reflection in
+  OracleRepositoryService with server-side PL/SQL blocks and add VTBARROW
+  query_arrow support to OracleArrowStreamExtractor."
 worksheet_format: compact
 status: stable
 state: completed
@@ -34,10 +36,12 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: oracle-repo
-    resource: "src/goe/persistence/oracle/oracle_repository.py::OracleRepositoryService"
+    resource: "repo:src/goe/persistence/oracle/oracle_repository.py::OracleReposito\
+      ryService"
     title: "Oracle OFFLOAD_REPO Persistence Service"
   - id: arrow-ext
-    resource: "src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor"
+    resource: "repo:src/goe/offload/transport/arrow_extractor.py::OracleArrowStream\
+      Extractor"
     title: "Streaming Oracle Arrow Batch Extractor"
 tags:
   - oracle

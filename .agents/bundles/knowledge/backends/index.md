@@ -1,8 +1,3 @@
----
-title: Backend Cloud DW Adapters
-description: Target database engines, DDL generation, staging ingestion, partitioning, and query optimization
----
-
 # Backend Cloud DW Adapters
 
 This section documents the target cloud data warehouse and query engine adapters supported by GOE.

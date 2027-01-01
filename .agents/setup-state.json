@@ -10,8 +10,8 @@
     "test_command": "GOOGLE_API_USE_CLIENT_CERTIFICATE=false uv run pytest tests/unit",
     "typecheck_command": "uv run mypy src/goe"
   },
-  "last_setup_at": "2026-11-01T15:25:00Z",
-  "okf_version": "0.2",
+  "last_setup_at": "2026-12-31T21:00:00Z",
+  "okf_version": "0.3",
   "project_domains": [
     "core-orchestration",
     "sqlspec-and-sql-ast",
@@ -23,6 +23,13 @@
   "workflow_preferences": {
     "execution_mode": "autonomous",
     "ignore_policy": "shared",
-    "review_gates": "strict"
-  }
+    "review_gates": "strict",
+    "feedback_store_dir": "spec-feedback",
+    "model_routing": "auto",
+    "sha_tracking": "strict",
+    "spec_branch": "flow-specs"
+  },
+  "last_successful_step": "complete",
+  "schema_version": "0.3",
+  "stop_check": "enforce"
 }

@@ -1,8 +1,3 @@
----
-title: Architecture & Orchestration
-description: Core architecture, lifecycle orchestration, canonical typing, and schema synchronization
----
-
 # Architecture & Orchestration
 
 This section documents the foundational architecture and orchestration runtime of the GOE framework.

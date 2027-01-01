@@ -6,7 +6,7 @@ mainAgent: false
 subagent: true
 readonly: true
 background: false
-commandExecutionPolicy: off
+commandExecutionPolicy: sandbox
 skills:
   - sqlspec-and-sql-ast
   - review-sqlspec-and-sql-ast
@@ -27,13 +27,13 @@ You are `sqlspec-and-sql-ast-reviewer`, an isolated read-only code and architect
 
 1. Load `.agents/skills/review-sqlspec-and-sql-ast/SKILL.md`, `.agents/skills/review-sqlspec-and-sql-ast/references/checklist.md`, and `.agents/skills/review-sqlspec-and-sql-ast/references/false-positive-suppressions.md`.
 2. Inspect the requested Git diff range or target files alongside surrounding module context in `src/goe/` and `tests/`.
-3. Evaluate every change against `SQL-01..06`, `tools/verify_architecture.py` boundaries, and public-seam test quality.
+3. Evaluate every change against `SQL-01..06`, `tools/verify_architecture.py` boundaries, and public-interface test quality.
 
 # Verification & Constraints
 
 - Operate strictly in read-only mode; never create, modify, or delete files.
 - Apply every `FP-SQL-*` suppression rule before reporting findings; never flag documented intentional patterns.
-- Reject implementation-coupled mocks, tautological assertions, nested imports, and inline `#` comments inside function/method bodies.
+- Reject private-detail mocks, mock-only assertions, nested imports, and inline `#` comments inside function/method bodies.
 
 # Output Contract
 

@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t20"
 chapter_id: null
 title: "Migrate Listener CLI to vtb and SyncHttpClient"
-description: "Update goe listener {start,worker,status,mcp} in src/goe/cli/commands/listener.py onto vtb, SyncHttpClient, run_stdio_server, and run_stdio_http_bridge, and delete legacy asgi.py."
+description: "Update goe listener {start,worker,status,mcp} in
+  src/goe/cli/commands/listener.py onto vtb, SyncHttpClient, run_stdio_server,
+  and run_stdio_http_bridge, and delete legacy asgi.py."
 worksheet_format: compact
 status: stable
 state: completed
@@ -35,7 +37,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-cli
-    resource: "src/goe/cli/commands/listener.py::listener"
+    resource: "repo:src/goe/cli/commands/listener.py::listener"
     title: "Listener CLI Command Group"
   - id: legacy-asgi
     resource: "src/goe/listener/asgi.py::app"

@@ -4,6 +4,13 @@
 
 This file records significant lifecycle operations, structural additions, and major evolutions to the GOE knowledge bundle.
 
+## 2026-12-31
+
+- **Flow Setup Alignment & OKF v0.3 Migration (`chore/flow-setup-okf-v03`)**:
+  - Migrated `.agents/bundles/` and `.agents/setup-state.json` from `OKF v0.2` to `OKF v0.3` (`flow setup apply --policy shared`), stripped YAML frontmatter from `16` subdirectory `index.md` files, normalized `repo:` source URIs across bundle concepts, and indexed all `42` product and knowledge chapters in `.agents/bundles/index.md`.
+  - Repaired `12` drifted `sources[].resource` symbol anchors (`BoundaryResolutionStage`, `ExecutionSink`, `DialectSqlEngine`, `OracleArrowStreamExtractor`, `GcsLoadJobStrategy`, `configure_cli`, `run_checked_cmd`, `find_environment_file`, `scan_paths`), replaced removed Make targets (`make target`, `make package`) in `knowledge/workflow.md` and `knowledge/operations/offload-home.md` with current `uv_build` and `scie-jump` targets, and synchronized `product/` and `knowledge/` chapters with native `Vertebra` and the `7`-rule `tools/verify_architecture.py` gate.
+  - Aligned all `8` project skills, checklists, false-positive suppressions, `8` subagents in `.agents/agents/` (`commandExecutionPolicy: sandbox` on read-only reviewers), `.codex/agents/listener-and-observability-*.toml`, and root `AGENTS.md`.
+
 ## 2026-12-02
 
 - **plan — Vertebra Platform Cutover and Standalone Packaging (`vertebra-platform-cutover`, 31 tasks)**:

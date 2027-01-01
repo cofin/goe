@@ -3,7 +3,10 @@ type: Task
 id: "vertebra-platform-cutover:t10"
 chapter_id: null
 title: "Route BigQuery Arrow Ingest Through SyncBigQueryClient"
-description: "Replace google-cloud-bigquery-storage and row protobuf builders in BigQuery ingest strategies with vertebra._bigquery.SyncBigQueryClient.append_arrow and expose read_table_arrow on BackendBigQueryApi."
+description: "Replace google-cloud-bigquery-storage and row protobuf builders in
+  BigQuery ingest strategies with
+  vertebra._bigquery.SyncBigQueryClient.append_arrow and expose read_table_arrow
+  on BackendBigQueryApi."
 worksheet_format: compact
 status: stable
 state: completed
@@ -34,10 +37,11 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: bq-ingest
-    resource: "src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStreamStrategy"
+    resource: "repo:src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStream\
+      Strategy"
     title: "BigQuery Data Ingestion Strategies"
   - id: bq-api
-    resource: "src/goe/offload/bigquery/bigquery_backend_api.py::BackendBigQueryApi"
+    resource: "repo:src/goe/offload/bigquery/bigquery_backend_api.py::BackendBigQueryApi"
     title: "Google BigQuery Backend API"
 tags:
   - bigquery

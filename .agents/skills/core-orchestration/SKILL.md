@@ -9,15 +9,15 @@ disable-model-invocation: false
 <!-- truth: start -->
 - Every value object, config, and stage artifact inherits from `FrozenBaseStruct(..., frozen=True)` or `BaseStruct` (`src/goe/typing.py`, `gc=False`); subclasses of `FrozenBaseStruct` must repeat `frozen=True` in the class header for strict `mypy`.
 - All JSON encoding/decoding routes through `src/goe/serializers.py` (`encode_json`, `encode_json_bytes`, `encode_json_into`, `format_json`, `decode_json`); direct `json.dumps`/`loads` or `msgspec.json.*` calls outside `serializers.py` fail `[raw-json]` in `tools/verify_architecture.py`.
-- `OffloadPipeline` (`src/goe/orchestration/pipeline.py`) executes 4 stateless stages (`DiscoveryStage -> BoundaryStage -> PlanResolutionStage -> OffloadPlanExecutor`) with an explicit `ExecutionContext` (`src/goe/orchestration/context.py`) and table-level `filelock` mutex (`orchestration_lock_for_table`).
+- `OffloadPipeline` (`src/goe/orchestration/pipeline.py`) executes 4 stateless stages (`DiscoveryStage -> BoundaryResolutionStage -> PlanResolutionStage -> OffloadPlanExecutor`) with an explicit `ExecutionContext` (`src/goe/orchestration/context.py`) and table-level `filelock` mutex (`orchestration_lock_for_table`).
 - `src/goe/cli/_lazy.py` (`resolve_lazy_attribute` + `bind_lazy_imports`) preserves fast CLI startup (~170ms) while honoring `@patch` mocks already in `module.__dict__`; keep `from goe.cli.main import cli, main` eager in `src/goe/cli/__init__.py`.
-- All 6 AST/token rules in `tools/verify_architecture.py` (`raw-json`, `sqlglot-boundary`, `oracledb-boundary`, `nested-import`, `member-ordering`, `inline-comment`) enforce zero unbaselined violations.
+- All 7 AST/token rules in `tools/verify_architecture.py` (`raw-json`, `sqlglot-boundary`, `oracledb-boundary`, `retired-sdk-boundary`, `nested-import`, `member-ordering`, `inline-comment`) enforce zero unbaselined violations.
 <!-- truth: end -->
 
 ## Workflow
 
 1. **Ground in Domain Seams & Knowledge**:
-   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.2 chapters before editing production modules:
+   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.3 chapters before editing production modules:
 - [Orchestration Core Engine](../../bundles/knowledge/architecture/orchestration.md)
 - [Offload Execution Lifecycle](../../bundles/knowledge/architecture/offload-lifecycle.md)
 - [Centralized Rich-Click CLI](../../bundles/knowledge/patterns/cli-architecture.md)
@@ -32,7 +32,7 @@ disable-model-invocation: false
 
 ## Guardrails
 
-- Never violate the 6 AST/token rules in `tools/verify_architecture.py` (`raw-json`, `sqlglot-boundary`, `oracledb-boundary`, `nested-import`, `member-ordering`, `inline-comment`).
+- Never violate the 7 AST/token rules in `tools/verify_architecture.py` (`raw-json`, `sqlglot-boundary`, `oracledb-boundary`, `retired-sdk-boundary`, `nested-import`, `member-ordering`, `inline-comment`).
 - Never introduce inline `#` comments inside function or method bodies; document rationale in Google-style docstrings.
 - Never add backward-compatibility shims, unused re-exports, or standalone `test_*_remediation.py` files; place tests in the canonical `tests/unit/` file for the module under test.
 - Check [Review Checklist](../review-core-orchestration/references/checklist.md) and [False-Positive Suppressions](../review-core-orchestration/references/false-positive-suppressions.md) before finalizing changes.

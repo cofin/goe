@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Apache Hadoop, Impala & Hive Backend Adapter
-description: HiveServer2 Thrift connectivity, HIVE/IMPALA/SPARK_CAPABILITIES, CachedBackendCatalog, DialectSqlEngine, Parquet/ORC storage, and stats computation.
+description: HiveServer2 Thrift connectivity, HIVE/IMPALA/SPARK_CAPABILITIES,
+  CachedBackendCatalog, DialectSqlEngine, Parquet/ORC storage, and stats
+  computation.
 status: stable
 tags:
   - reference
@@ -19,13 +21,13 @@ verified:
     commit: 02b9409
 sources:
   - id: hive-api
-    resource: src/goe/offload/hadoop/hive_backend_api.py::BackendHiveApi
+    resource: repo:src/goe/offload/hadoop/hive_backend_api.py::BackendHiveApi
     title: Apache Hive Backend API Adapter
   - id: impala-api
-    resource: src/goe/offload/hadoop/impala_backend_api.py::BackendImpalaApi
+    resource: repo:src/goe/offload/hadoop/impala_backend_api.py::BackendImpalaApi
     title: Apache Impala Backend API Adapter
   - id: spark-api
-    resource: src/goe/offload/spark/spark_thrift_backend_api.py::BackendSparkThriftApi
+    resource: repo:src/goe/offload/spark/spark_thrift_backend_api.py::BackendSparkThriftApi
     title: Spark Thrift Backend API Adapter
 ---
 

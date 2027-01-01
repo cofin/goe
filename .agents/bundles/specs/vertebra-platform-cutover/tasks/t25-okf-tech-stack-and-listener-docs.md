@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t25"
 chapter_id: null
 title: "Sync OKF Tech Stack and Listener Docs"
-description: "Update tech-stack.md, listener/rest-api.md, and listener/worker-and-redis.md to document native Vertebra, AgentPlugin MCP 2026-07-28, shm:// AsyncCacheStore, GOE_QUEUE_*, uv_build, and scie-jump."
+description: "Update tech-stack.md, listener/rest-api.md, and
+  listener/worker-and-redis.md to document native Vertebra, AgentPlugin MCP
+  2026-07-28, shm:// AsyncCacheStore, GOE_QUEUE_*, uv_build, and scie-jump."
 worksheet_format: compact
 status: stable
 state: completed
@@ -32,13 +34,13 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: pyproject
-    resource: "pyproject.toml::project"
+    resource: "repo:pyproject.toml::project"
     title: "GOE Build System and Dependency Manifest"
   - id: listener-app
-    resource: "src/goe/listener/app.py::create_app"
+    resource: "repo:src/goe/listener/app.py::create_app"
     title: "GOE Listener Application Factory"
   - id: listener-store
-    resource: "src/goe/listener/jobs/store.py::create_job_store"
+    resource: "repo:src/goe/listener/jobs/store.py::create_job_store"
     title: "Oracle Durable Job Queue Store"
 tags:
   - docs

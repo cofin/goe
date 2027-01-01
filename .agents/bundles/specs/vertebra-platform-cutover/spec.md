@@ -2,7 +2,9 @@
 type: Spec
 flow_id: vertebra-platform-cutover
 title: "Vertebra Platform Cutover and Standalone Packaging"
-description: "Replace the Litestar listener stack, cloud storage SDKs, C++/ODBC database bindings, and PyApp bundler with vertebra-core>=0.8.0 companion wheels and scie-jump v1.13.0 standalone executables."
+description: "Replace the Litestar listener stack, cloud storage SDKs, C++/ODBC
+  database bindings, and PyApp bundler with vertebra-core>=0.8.0 companion
+  wheels and scie-jump v1.13.0 standalone executables."
 status: stable
 state: completed
 has_chapters: false
@@ -28,37 +30,39 @@ tags:
   - vertebra
 sources:
   - id: pyproject
-    resource: "pyproject.toml::project"
+    resource: "repo:pyproject.toml::project"
     title: "GOE Build System and Dependency Manifest"
   - id: arch-check
-    resource: "tools/verify_architecture.py::scan_paths"
+    resource: "repo:tools/verify_architecture.py::scan_paths"
     title: "AST and Token Architecture Boundary Verifier"
   - id: storage-service
-    resource: "src/goe/filesystem/storage_service.py::StagingStorageService"
+    resource: "repo:src/goe/filesystem/storage_service.py::StagingStorageService"
     title: "Multicloud Staging Storage Service"
   - id: oracle-registry
-    resource: "src/goe/persistence/registry.py::OracleDatabaseRegistry"
+    resource: "repo:src/goe/persistence/registry.py::OracleDatabaseRegistry"
     title: "Pooled SQLSpec Oracle Database Registry"
   - id: oracle-repo
-    resource: "src/goe/persistence/oracle/oracle_repository.py::OracleRepositoryService"
+    resource: "repo:src/goe/persistence/oracle/oracle_repository.py::OracleReposito\
+      ryService"
     title: "Oracle OFFLOAD_REPO Persistence Service"
   - id: duckdb-engine
-    resource: "src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
+    resource: "repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
     title: "DuckDB 2.0 Session and Secret Engine"
   - id: bq-ingest
-    resource: "src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStreamStrategy"
+    resource: "repo:src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStream\
+      Strategy"
     title: "BigQuery Data Ingestion Strategies"
   - id: listener-app
-    resource: "src/goe/listener/app.py::create_app"
+    resource: "repo:src/goe/listener/app.py::create_app"
     title: "GOE Listener Application Factory"
   - id: listener-store
-    resource: "src/goe/listener/jobs/store.py::create_job_store"
+    resource: "repo:src/goe/listener/jobs/store.py::create_job_store"
     title: "Oracle Durable Job Queue Store"
   - id: listener-mcp
-    resource: "src/goe/listener/mcp.py::ConfirmationGate"
+    resource: "repo:src/goe/listener/mcp.py::ConfirmationGate"
     title: "Listener MCP Configuration and Confirmation Gate"
   - id: listener-cli
-    resource: "src/goe/cli/commands/listener.py::listener"
+    resource: "repo:src/goe/cli/commands/listener.py::listener"
     title: "Listener CLI Command Group"
   - id: legacy-bundler
     resource: "tools/bundle_python.py::DEFAULT_PYTHON_VERSION"

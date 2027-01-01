@@ -1,8 +1,3 @@
----
-title: Specifications Registry
-description: Active, planned, and completed feature specifications and task worksheets
----
-
 # Specifications Registry
 
 This directory contains specifications and task worksheets for active and planned work streams in Flow. Completed flows are contracted and archived into [Knowledge](../knowledge/index.md) and recorded in [Change Log](../log.md).

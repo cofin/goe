@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t04"
 chapter_id: null
 title: "Default OracleDatabaseRegistry to Vertebra TTC"
-description: "Default OracleDatabaseRegistry sync and async pools to vertebra.extensions.sqlspec.adapters.oracle with thick/proxy oracledb fallback and explicit adm_session(action=...) arguments."
+description: "Default OracleDatabaseRegistry sync and async pools to
+  vertebra.extensions.sqlspec.adapters.oracle with thick/proxy oracledb fallback
+  and explicit adm_session(action=...) arguments."
 worksheet_format: compact
 status: stable
 state: completed
@@ -35,10 +37,10 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: oracle-registry
-    resource: "src/goe/persistence/registry.py::OracleDatabaseRegistry"
+    resource: "repo:src/goe/persistence/registry.py::OracleDatabaseRegistry"
     title: "Pooled SQLSpec Oracle Database Registry"
   - id: oracle-fe
-    resource: "src/goe/offload/oracle/oracle_frontend_api.py::OracleFrontendApi"
+    resource: "repo:src/goe/offload/oracle/oracle_frontend_api.py::OracleFrontendApi"
     title: "Oracle Frontend API"
 tags:
   - oracle

@@ -1,7 +1,8 @@
 ---
 type: concept
 title: Offload Home Runtime & Packaging
-description: OFFLOAD_HOME directory layout, build targets, Makefile automation, and virtualenv management.
+description: OFFLOAD_HOME directory layout, build targets, Makefile automation,
+  and virtualenv management.
 status: stable
 tags:
   - reference
@@ -9,18 +10,18 @@ tags:
   - packaging
   - makefile
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: settings
-    resource: src/goe/config/settings.py::find_environment_file
+    resource: repo:src/goe/config/config_file.py::find_environment_file
     title: OFFLOAD_HOME and Environment File Discovery
   - id: locking
-    resource: src/goe/platform/locking.py::orchestration_lock_for_table
+    resource: repo:src/goe/platform/locking.py::orchestration_lock_for_table
     title: Run Directory Table Lock
 ---
 
@@ -51,16 +52,10 @@ $OFFLOAD_HOME/
 
 ## Build & Packaging Automation (`Makefile`)
 
-- **`make install-dev`**: Recreates local `.venv/` and installs package in editable mode with development dependencies (`pip install -e .[dev]`).
-- **`make install-dev-extras`**: Installs optional connectors for Snowflake, MSSQL, and Hadoop.
-- **`make target`**:
-  - Builds Python wheel into `dist/` (which packages `src/goe/report/templates/` and `src/goe/persistence/oracle/ddl/`).
-  - Assembles runtime directory structure under `target/offload/`.
-  - Copies Oracle setup scripts from `src/goe/persistence/oracle/ddl/` into `setup/`.
-  - Injects semantic version and git commit hash into `setup/` scripts and package specs.
-  - Sets strict directory permissions (`775` on `run/` and `log/`, `640` on `conf/*`).
-- **`make package`**: Compiles `target/offload/` into deployment tarball `goe_<version>.tar.gz`.
-- **`make install`**: Unpacks `goe_<version>.tar.gz` into `$OFFLOAD_HOME`, creates virtual environment in `$OFFLOAD_HOME/.venv`, and installs the wheel.
+- **`make install`** (aliases `make install-dev`, `make install-dev-extras`): Configures `uv.toml` via `make setup-env` and syncs all extras and dev dependencies (`uv sync --all-extras --dev`).
+- **`make build`** / **`make build-wheel`**: Builds pure Python wheels (and sdist) into `dist/` using `uv_build`, packaging `src/goe/report/templates/` and `src/goe/persistence/oracle/ddl/`.
+- **`make build-onefile`**: Builds standalone `a-scie/jump` single-file executables (`tools/build_scie.py`) into `dist/` with `.sha256` sidecars and `goe`/`listener`/`worker` boot commands.
+- **`make spark-listener`**: Compiles the Scala Spark listener JARs under `tools/spark-listener/`.
 
-[^settings]: `src/goe/config/settings.py::find_environment_file` — OFFLOAD_HOME and Environment File Discovery.
+[^settings]: `src/goe/config/config_file.py::find_environment_file` — OFFLOAD_HOME and Environment File Discovery.
 [^locking]: `src/goe/platform/locking.py::orchestration_lock_for_table` — Run Directory Table Lock.

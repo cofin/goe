@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t07"
 chapter_id: null
 title: "Migrate DuckDB Engine and Pushdown Client"
-description: "Migrate DuckDBEngine, DuckDBParquetWriter, and OracleExtensionTransport onto vertebra._duckdb.SyncDuckDBClient and DuckDBSecretConfig while removing unused _sqlspec_config."
+description: "Migrate DuckDBEngine, DuckDBParquetWriter, and
+  OracleExtensionTransport onto vertebra._duckdb.SyncDuckDBClient and
+  DuckDBSecretConfig while removing unused _sqlspec_config."
 worksheet_format: compact
 status: stable
 state: completed
@@ -35,10 +37,11 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: duckdb-engine
-    resource: "src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
+    resource: "repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
     title: "DuckDB 2.0 Session and Cloud Secret Engine"
   - id: parquet-writer
-    resource: "src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter"
+    resource: "repo:src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParqu\
+      etWriter"
     title: "Multi-File DuckDB Parquet Writer"
 tags:
   - duckdb

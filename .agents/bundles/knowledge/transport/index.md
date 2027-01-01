@@ -1,8 +1,3 @@
----
-title: Data Transport, Spark & DuckDB Engines
-description: PySpark extraction, Dataproc Serverless, DuckDB 2.0 transport, Spark listener metrics, and staging serialization codecs
----
-
 # Data Transport, Spark & DuckDB Engines
 
 This section documents the distributed and local transport layer, Spark and Dataproc execution engines, opt-in zero-JVM DuckDB transport, and serialization codecs utilized by GOE.

@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Azure Blob & ADLS Gen2 Storage Adapter
-description: StagingStorageService Azure backend over vertebra.storage.SyncObjectStore and ObjectStoreBackend, Entra ID and SAS authentication, limit-2 stat probes, and reverse-depth ADLS Gen2 deletion.
+description: StagingStorageService Azure backend over
+  vertebra.storage.SyncObjectStore and ObjectStoreBackend, Entra ID and SAS
+  authentication, limit-2 stat probes, and reverse-depth ADLS Gen2 deletion.
 status: stable
 tags:
   - reference
@@ -20,13 +22,13 @@ verified:
     commit: 930a484
 sources:
   - id: storage-svc
-    resource: src/goe/filesystem/storage_service.py::StagingStorageService
+    resource: repo:src/goe/filesystem/storage_service.py::StagingStorageService
     title: Unified Multicloud Staging Storage Service
   - id: goe-dfs
-    resource: src/goe/filesystem/goe_dfs.py::CloudStorageDfsAdapter
+    resource: repo:src/goe/filesystem/goe_dfs.py::CloudStorageDfsAdapter
     title: Cloud Storage DFS Adapter
   - id: storage-otel
-    resource: src/goe/observability/storage.py::traced_storage_call
+    resource: repo:src/goe/observability/storage.py::traced_storage_call
     title: OpenTelemetry Storage Call Decorator
 ---
 

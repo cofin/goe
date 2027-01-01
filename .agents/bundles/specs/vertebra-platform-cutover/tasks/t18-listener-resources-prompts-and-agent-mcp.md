@@ -3,7 +3,10 @@ type: Task
 id: "vertebra-platform-cutover:t18"
 chapter_id: null
 title: "Configure AgentPlugin MCP, Resources, and Prompts"
-description: "Migrate GOEResourcesController, GOEPromptController, and mcp.py onto vertebra.agent (AgentPlugin, MCPConfig, CacheMCPTaskStore on shm://goe-mcp-tasks, FilesystemSkillSource, and MRTRManager/ConfirmationGate)."
+description: "Migrate GOEResourcesController, GOEPromptController, and mcp.py
+  onto vertebra.agent (AgentPlugin, MCPConfig, CacheMCPTaskStore on
+  shm://goe-mcp-tasks, FilesystemSkillSource, and
+  MRTRManager/ConfirmationGate)."
 worksheet_format: compact
 status: stable
 state: completed
@@ -34,13 +37,13 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: mcp-cfg
-    resource: "src/goe/listener/mcp.py::ConfirmationGate"
+    resource: "repo:src/goe/listener/mcp.py::ConfirmationGate"
     title: "Listener MCP Configuration and Confirmation Gate"
   - id: res-ctrl
-    resource: "src/goe/listener/controllers/resources.py::GOEResourcesController"
+    resource: "repo:src/goe/listener/controllers/resources.py::GOEResourcesController"
     title: "goe:// Static and Templated MCP Resources Controller"
   - id: prm-ctrl
-    resource: "src/goe/listener/controllers/prompts.py::GOEPromptController"
+    resource: "repo:src/goe/listener/controllers/prompts.py::GOEPromptController"
     title: "Guided DBA Workflow MCP Prompts Controller"
 tags:
   - listener

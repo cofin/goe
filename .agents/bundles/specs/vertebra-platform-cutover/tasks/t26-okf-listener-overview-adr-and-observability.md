@@ -3,7 +3,10 @@ type: Task
 id: "vertebra-platform-cutover:t26"
 chapter_id: null
 title: "Sync Listener Overview, ADR-003, and Observability"
-description: "Update listener/index.md, adr-003-staged-offload-pipeline-and-oracle-durable-listener.md, and operations/observability.md for native Vertebra, GOE_QUEUE_*, and TelemetryPlugin."
+description: "Update listener/index.md,
+  adr-003-staged-offload-pipeline-and-oracle-durable-listener.md, and
+  operations/observability.md for native Vertebra, GOE_QUEUE_*, and
+  TelemetryPlugin."
 worksheet_format: compact
 status: stable
 state: completed
@@ -14,7 +17,8 @@ depends_on:
   - "vertebra-platform-cutover:t23"
 read_set:
   - ".agents/bundles/knowledge/listener/index.md:1-60"
-  - ".agents/bundles/knowledge/decisions/adr-003-staged-offload-pipeline-and-oracle-durable-listener.md:1-120"
+  - ".agents/bundles/knowledge/decisions/adr-003-staged-offload-pipeline-and-or\
+    acle-durable-listener.md:1-120"
   - ".agents/bundles/knowledge/operations/observability.md:1-120"
   - ".agents/bundles/knowledge/standards/database-and-sql.md:1-110"
 files:
@@ -34,7 +38,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-tel
-    resource: "src/goe/listener/telemetry.py::build_listener_otel_plugin"
+    resource: "repo:src/goe/listener/telemetry.py::build_listener_otel_plugin"
     title: "Listener TelemetryPlugin and MCP Span Hooks"
 tags:
   - docs

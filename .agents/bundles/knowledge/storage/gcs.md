@@ -1,7 +1,10 @@
 ---
 type: concept
 title: Google Cloud Storage (GCS) & StagingStorageService Adapter
-description: StagingStorageService and CloudStorageDfsAdapter over vertebra.storage.SyncObjectStore and ObjectStoreBackend, SyncGcpTokenCache authentication, atomic if_not_exists uploads, bounded list_page probes, remote log streaming, and OpenTelemetry spans.
+description: StagingStorageService and CloudStorageDfsAdapter over
+  vertebra.storage.SyncObjectStore and ObjectStoreBackend, SyncGcpTokenCache
+  authentication, atomic if_not_exists uploads, bounded list_page probes, remote
+  log streaming, and OpenTelemetry spans.
 status: stable
 tags:
   - storage
@@ -19,19 +22,19 @@ verified:
     commit: 930a484
 sources:
   - id: storage-svc
-    resource: src/goe/filesystem/storage_service.py::StagingStorageService
+    resource: repo:src/goe/filesystem/storage_service.py::StagingStorageService
     title: Unified Multi-Cloud Staging Storage Service
   - id: goe-dfs
-    resource: src/goe/filesystem/goe_dfs.py::CloudStorageDfsAdapter
+    resource: repo:src/goe/filesystem/goe_dfs.py::CloudStorageDfsAdapter
     title: Cloud Storage DFS Adapter
   - id: gcp-creds
-    resource: src/goe/config/gcp_credentials.py::build_gcp_token_cache
+    resource: repo:src/goe/config/gcp_credentials.py::build_gcp_token_cache
     title: Keyless Google Cloud ADC and Token Cache Resolver
   - id: log-fh
-    resource: src/goe/util/goe_log_fh.py::GOELogFileHandle
+    resource: repo:src/goe/util/goe_log_fh.py::GOELogFileHandle
     title: Object-Store Streaming Log File Handle
   - id: storage-otel
-    resource: src/goe/observability/storage.py::traced_storage_call
+    resource: repo:src/goe/observability/storage.py::traced_storage_call
     title: OpenTelemetry Storage Call Decorator
 ---
 

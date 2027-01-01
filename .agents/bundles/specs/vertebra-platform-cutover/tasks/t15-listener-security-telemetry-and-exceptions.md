@@ -3,7 +3,10 @@ type: Task
 id: "vertebra-platform-cutover:t15"
 chapter_id: null
 title: "Migrate SecurityPlugin, TelemetryPlugin, and Exceptions"
-description: "Replace litestar_security, litestar.plugins.opentelemetry, and litestar.exceptions across security.py, telemetry.py, and exceptions/handlers.py with native Vertebra plugins and problem-details handlers."
+description: "Replace litestar_security, litestar.plugins.opentelemetry, and
+  litestar.exceptions across security.py, telemetry.py, and
+  exceptions/handlers.py with native Vertebra plugins and problem-details
+  handlers."
 worksheet_format: compact
 status: stable
 state: completed
@@ -33,13 +36,13 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-sec
-    resource: "src/goe/listener/security.py::build_security_config"
+    resource: "repo:src/goe/listener/security.py::build_security_config"
     title: "Listener Authentication and Security Configuration"
   - id: listener-tel
-    resource: "src/goe/listener/telemetry.py::build_listener_otel_plugin"
+    resource: "repo:src/goe/listener/telemetry.py::build_listener_otel_plugin"
     title: "Listener OpenTelemetry Plugin and MCP Span Hooks"
   - id: listener-exc
-    resource: "src/goe/listener/exceptions/handlers.py::ApplicationError"
+    resource: "repo:src/goe/listener/exceptions/handlers.py::ApplicationError"
     title: "Listener HTTP Exception Classes and Error Handlers"
 tags:
   - listener

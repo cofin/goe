@@ -1,8 +1,3 @@
----
-title: Testing & Verification
-description: Public-seam TDD strategy, offline unit doubles, and Docker Oracle integration harness for GOE.
----
-
 # Testing & Verification
 
 This section documents the testing architecture, public-seam TDD rules, offline test doubles, and CI integration harness for GOE.

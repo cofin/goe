@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Snowflake Backend Adapter
-description: Snowflake connector lifecycle, SNOWFLAKE_CAPABILITIES, CachedBackendCatalog, DialectSqlEngine, stages, storage integrations, and COPY INTO ingestion.
+description: Snowflake connector lifecycle, SNOWFLAKE_CAPABILITIES,
+  CachedBackendCatalog, DialectSqlEngine, stages, storage integrations, and COPY
+  INTO ingestion.
 status: stable
 tags:
   - reference
@@ -17,10 +19,10 @@ verified:
     commit: 02b9409
 sources:
   - id: sf-api
-    resource: src/goe/offload/snowflake/snowflake_backend_api.py::BackendSnowflakeApi
+    resource: repo:src/goe/offload/snowflake/snowflake_backend_api.py::BackendSnowflakeApi
     title: Snowflake Backend API Adapter
   - id: sf-table
-    resource: src/goe/offload/snowflake/snowflake_backend_table.py::BackendSnowflakeTable
+    resource: repo:src/goe/offload/snowflake/snowflake_backend_table.py::BackendSnowflakeTable
     title: Snowflake Backend Table Adapter
 ---
 

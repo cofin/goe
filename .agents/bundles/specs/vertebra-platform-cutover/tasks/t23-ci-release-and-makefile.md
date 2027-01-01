@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t23"
 chapter_id: null
 title: "Update Release Workflows, CI, and Makefile"
-description: "Remove PyApp, Zig, Rust, and cargo-zigbuild from release.yaml, build scie-jump standalone binaries with smoke checks, update ci.yaml, and add build-wheel and build-onefile Makefile targets."
+description: "Remove PyApp, Zig, Rust, and cargo-zigbuild from release.yaml,
+  build scie-jump standalone binaries with smoke checks, update ci.yaml, and add
+  build-wheel and build-onefile Makefile targets."
 worksheet_format: compact
 status: stable
 state: completed
@@ -32,7 +34,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: makefile
-    resource: "Makefile::lint"
+    resource: "repo:Makefile::lint"
     title: "Repository Build, Lint, and Packaging Targets"
 tags:
   - packaging

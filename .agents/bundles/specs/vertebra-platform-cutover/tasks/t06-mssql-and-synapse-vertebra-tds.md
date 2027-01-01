@@ -3,7 +3,8 @@ type: Task
 id: "vertebra-platform-cutover:t06"
 chapter_id: null
 title: "Migrate MSSQL and Synapse to Vertebra TDS"
-description: "Replace mssql-python and pyodbc in MSSQLFrontendApi and BackendSynapseApi with pure-Rust vertebra.extensions.sqlspec.adapters.mssql."
+description: "Replace mssql-python and pyodbc in MSSQLFrontendApi and
+  BackendSynapseApi with pure-Rust vertebra.extensions.sqlspec.adapters.mssql."
 worksheet_format: compact
 status: stable
 state: completed
@@ -33,10 +34,10 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: mssql-fe
-    resource: "src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi"
+    resource: "repo:src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi"
     title: "Microsoft SQL Server Frontend API"
   - id: synapse-be
-    resource: "src/goe/offload/microsoft/synapse_backend_api.py::BackendSynapseApi"
+    resource: "repo:src/goe/offload/microsoft/synapse_backend_api.py::BackendSynapseApi"
     title: "Azure Synapse Backend API"
 tags:
   - mssql

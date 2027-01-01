@@ -1,7 +1,9 @@
 ---
 type: decision
 title: "ADR-001: Pooled SQLSpec Oracle Data Layer & SQLGlot AST Boundary"
-description: Isolate Oracle driver pooling in SQLSpec OracleDatabaseRegistry and encapsulate all SQLGlot AST generation behind DialectSqlEngine and PredicateCompiler.
+description: Isolate Oracle driver pooling in SQLSpec OracleDatabaseRegistry and
+  encapsulate all SQLGlot AST generation behind DialectSqlEngine and
+  PredicateCompiler.
 status: stable
 tags:
   - decision
@@ -10,29 +12,29 @@ tags:
   - sqlglot
   - oracle
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: ora-registry
-    resource: src/goe/persistence/registry.py::OracleDatabaseRegistry
+    resource: repo:src/goe/persistence/registry.py::OracleDatabaseRegistry
     title: Pooled SQLSpec Oracle Database Registry
   - id: dialect-engine
-    resource: src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
+    resource: repo:src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
     title: Multi-Dialect SQLGlot AST Engine
   - id: verify-arch
-    resource: tools/verify_architecture.py::verify_architecture
-    title: AST Boundary Verification Gate
+    resource: repo:tools/verify_architecture.py::scan_paths
+    title: AST Boundary Verification Check
 ---
 
 # ADR-001: Pooled SQLSpec Oracle Data Layer & SQLGlot AST Boundary
 
 <!-- truth: start -->
 - **Status**: Accepted (`stable`).
-- **Decision**: Route all Oracle catalog and repository access through pooled `OracleDatabaseRegistry` (`sqlspec.adapters.oracledb.OracleSyncConfig` + `SQLFileLoader`), and isolate all `sqlglot` AST parsing/rendering inside `src/goe/offload/sql_ast/` and `src/goe/offload/predicates/`.[^ora-registry][^dialect-engine]
+- **Decision**: Route all Oracle catalog and repository access through pooled `OracleDatabaseRegistry` (`vertebra.extensions.sqlspec.adapters.oracle` pure-Rust TTC by default with `sqlspec.adapters.oracledb` fallback for Thick mode and proxy DDL, plus `SQLFileLoader`), and isolate all `sqlglot` AST parsing and rendering inside `src/goe/offload/sql_ast/` and `src/goe/offload/predicates/`.[^ora-registry][^dialect-engine]
 - **Enforcement**: `tools/verify_architecture.py` enforces `oracledb-boundary` and `sqlglot-boundary` with zero unbaselined exceptions.[^verify-arch]
 <!-- truth: end -->
 
@@ -51,9 +53,9 @@ Legacy GOE opened unpooled `cx_Oracle`/`oracledb` connections per call, re-execu
 ## Consequences
 
 - `OracleDatabaseRegistry` initializes session NLS/timezone settings once via pool callback, tags `V$SESSION.CLIENT_INFO` with W3C `traceparent`, and executes named SQL from `src/goe/offload/oracle/sql/oracle_catalog.sql` and `src/goe/persistence/sql/oracle_repo.sql`.[^ora-registry]
-- `GOEOracleDialect` (`src/goe/offload/sql_ast/dialect_engine.py`) extends `sqlglot.dialects.oracle.Oracle` to round-trip `PARTITION (...)`, `SUBPARTITION (...)`, and `AS OF SCN <int>` clauses.[^dialect-engine]
-- `tools/verify_architecture.py` fails CI if any module outside the designated boundary packages imports `oracledb` or `sqlglot`.[^verify-arch]
+- `DialectSqlEngine` (`src/goe/offload/sql_ast/dialect_engine.py`) renders Oracle `PARTITION (...)`, `SUBPARTITION (...)`, and `AS OF SCN <int>` clauses through `sqlglot` AST nodes (`exp.Partition`, `exp.Version`) and builds cross-dialect DDL/DML.[^dialect-engine]
+- `tools/verify_architecture.py` fails CI if any module outside the designated boundary packages imports `oracledb`, `vertebra._oracle`, or `sqlglot`.[^verify-arch]
 
 [^ora-registry]: `src/goe/persistence/registry.py::OracleDatabaseRegistry` — Pooled SQLSpec Oracle connection registry and session initializer.
-[^dialect-engine]: `src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine` — Multi-dialect SQLGlot AST engine and custom `GOEOracleDialect`.
-[^verify-arch]: `tools/verify_architecture.py::verify_architecture` — AST boundary checker enforcing `oracledb-boundary` and `sqlglot-boundary`.
+[^dialect-engine]: `src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine` — Multi-dialect SQLGlot AST engine.
+[^verify-arch]: `tools/verify_architecture.py::scan_paths` — AST boundary checker enforcing `oracledb-boundary` and `sqlglot-boundary`.

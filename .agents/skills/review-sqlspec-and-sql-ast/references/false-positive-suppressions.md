@@ -1,9 +1,9 @@
 # False-Positive Suppressions: SQLSpec Data Layer, SQLGlot AST Seam & Predicates (`FP-SQL`)
 
-## `FP-SQL-01`: DO NOT FLAG integer literal `AS OF SCN <int>` in `GOEOracleDialect` extraction SQL as a missing bind parameter
+## `FP-SQL-01`: DO NOT FLAG integer literal `AS OF SCN <int>` in `DialectSqlEngine` extraction SQL as a missing bind parameter
 
-- **Directive**: DO NOT FLAG integer literal `AS OF SCN <int>` in `GOEOracleDialect` extraction SQL as a missing bind parameter.
-- **Rationale**: Oracle Flashback `AS OF SCN` in parallel Spark JDBC and `cofin/duckdb-oracle` `oracle_query(...)` requires an integer SCN literal (`int(scn)`); `GOEOracleDialect` validates `int` type before rendering.
+- **Directive**: DO NOT FLAG integer literal `AS OF SCN <int>` in `DialectSqlEngine` extraction SQL as a missing bind parameter.
+- **Rationale**: Oracle Flashback `AS OF SCN` in parallel Spark JDBC and `cofin/duckdb-oracle` `oracle_query(...)` requires an integer SCN literal (`int(scn)`); `DialectSqlEngine` validates `int` type before rendering.
 
 ## `FP-SQL-02`: DO NOT FLAG `exp.Var` verbatim leaves in `DialectSqlEngine` as raw SQL concatenation
 

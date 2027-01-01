@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t24"
 chapter_id: null
 title: "Update Cloud Run Container and Deployment Docs"
-description: "Update docs/google_cloud_run/Dockerfile, docs/google_cloud_run/README.md, and cloud-run-deployment.md for vertebra-core wheels, goe listener start, and goe listener worker."
+description: "Update docs/google_cloud_run/Dockerfile,
+  docs/google_cloud_run/README.md, and cloud-run-deployment.md for vertebra-core
+  wheels, goe listener start, and goe listener worker."
 worksheet_format: compact
 status: stable
 state: completed
@@ -36,7 +38,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-cli
-    resource: "src/goe/cli/commands/listener.py::listener"
+    resource: "repo:src/goe/cli/commands/listener.py::listener"
     title: "Listener CLI Command Group"
 tags:
   - docs

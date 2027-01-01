@@ -17,7 +17,7 @@ disable-model-invocation: false
 ## Workflow
 
 1. **Ground in Domain Seams & Knowledge**:
-   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.2 chapters before editing production modules:
+   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.3 chapters before editing production modules:
 - [Canonical Type Mapping System](../../bundles/knowledge/architecture/type-mapping.md)
 - [Google Cloud BigQuery Backend Adapter](../../bundles/knowledge/backends/bigquery.md)
 - [DuckDB 2.0 & duckdb-oracle Transport](../../bundles/knowledge/transport/duckdb.md)

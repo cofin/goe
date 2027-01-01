@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t19"
 chapter_id: null
 title: "Build Native Vertebra App and Protocol Contract"
-description: "Replace Litestar create_app in src/goe/listener/app.py with native Vertebra registering SecurityPlugin, ProblemDetailsPlugin, TelemetryPlugin, ZPagesPlugin, AutowirePlugin, QueuePlugin, AgentPlugin, and OpenAPIConfig."
+description: "Replace Litestar create_app in src/goe/listener/app.py with native
+  Vertebra registering SecurityPlugin, ProblemDetailsPlugin, TelemetryPlugin,
+  ZPagesPlugin, AutowirePlugin, QueuePlugin, AgentPlugin, and OpenAPIConfig."
 worksheet_format: compact
 status: stable
 state: completed
@@ -33,7 +35,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-app
-    resource: "src/goe/listener/app.py::create_app"
+    resource: "repo:src/goe/listener/app.py::create_app"
     title: "GOE Listener Application Factory"
 tags:
   - listener

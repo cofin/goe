@@ -1,7 +1,9 @@
 ---
 type: gotcha
 title: Runtime, Driver & Adapter Gotchas
-description: Verified footguns and runtime caveats across msgspec typing, SQLGlot AST rendering, pure-Rust Oracle/MSSQL/BigQuery/DuckDB/storage drivers, Vertebra Listener SHM caching, and standalone scie packaging.
+description: Verified footguns and runtime caveats across msgspec typing,
+  SQLGlot AST rendering, pure-Rust Oracle/MSSQL/BigQuery/DuckDB/storage drivers,
+  Vertebra Listener SHM caching, and standalone scie packaging.
 status: stable
 tags:
   - gotchas
@@ -20,25 +22,25 @@ verified:
     commit: f7726ae
 sources:
   - id: goe-typing
-    resource: src/goe/typing.py::FrozenBaseStruct
+    resource: repo:src/goe/typing.py::FrozenBaseStruct
     title: Frozen msgspec Struct Base Class
   - id: dialect-engine
-    resource: src/goe/offload/sql_ast/dialect_engine.py::GOEOracleDialect
-    title: Custom Oracle Dialect and BigQuery DDL Builder
+    resource: repo:src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
+    title: Multi-Dialect SQLGlot AST Engine and BigQuery DDL Builder
   - id: ora-registry
-    resource: src/goe/persistence/registry.py::OracleDatabaseRegistry
+    resource: repo:src/goe/persistence/registry.py::OracleDatabaseRegistry
     title: Oracle Database Registry Rust TTC Default and Fallback
   - id: listener-cache
-    resource: src/goe/listener/cache.py::ListenerCache
+    resource: repo:src/goe/listener/cache.py::ListenerCache
     title: Shared-Memory ListenerCache with Chunking and Singleflight
   - id: listener-store
-    resource: src/goe/listener/jobs/store.py::GOEOracleQueueStore
+    resource: repo:src/goe/listener/jobs/store.py::GOEOracleQueueStore
     title: Oracle Durable Queue Store on GOE_QUEUE_* Tables
   - id: duckdb-engine
-    resource: src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
+    resource: repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
     title: Vertebra Embedded DuckDB 2.0 Engine
   - id: build-scie
-    resource: tools/build_scie.py::build_scie
+    resource: repo:tools/build_scie.py::build_scie
     title: Standalone scie-jump Executable Builder
 ---
 
@@ -73,7 +75,7 @@ sources:
 - **Live Wire-Protocol Integration Scope**: Unit tests exercise `GOEOracleQueueStore`, `OracleRepositoryService` anonymous PL/SQL UDT blocks, `SyncBigQueryClient` Storage Write API pending commits, and `MSSQLSyncConfig` / Entra `FEDAUTH` through in-memory doubles and contract tests; live wire-protocol validation against Oracle Free, BigQuery, and SQL Server/Synapse runs in integration CI suites when database credentials are configured.
 
 [^goe-typing]: `src/goe/typing.py::FrozenBaseStruct` — Base `msgspec.Struct` classes with `gc=False` and `kw_only=True`.
-[^dialect-engine]: `src/goe/offload/sql_ast/dialect_engine.py::GOEOracleDialect` — Custom Oracle SQLGlot dialect and multi-backend SQL builder.
+[^dialect-engine]: `src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine` — Multi-dialect SQLGlot AST engine and BigQuery DDL builder.
 [^ora-registry]: `src/goe/persistence/registry.py::OracleDatabaseRegistry` — Pooled SQLSpec Oracle connection registry.
 [^listener-cache]: `src/goe/listener/cache.py::ListenerCache` — Cross-worker SHM cache with chunking, generation counters, and singleflight.
 [^listener-store]: `src/goe/listener/jobs/store.py::GOEOracleQueueStore` — Oracle durable job queue store backed by `GOE_QUEUE_*` tables.

@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Dataproc, Spark, DuckDB & Query Import Execution Engines
-description: Cost-based TransportSelector, decomposed transport packages, Dataproc Serverless Batches, Livy REST, Query Import Arrow Parquet streaming, and OpenTelemetry transport spans.
+description: Cost-based TransportSelector, decomposed transport packages,
+  Dataproc Serverless Batches, Livy REST, Query Import Arrow Parquet streaming,
+  and OpenTelemetry transport spans.
 status: stable
 tags:
   - reference
@@ -12,18 +14,18 @@ tags:
   - livy
   - opentelemetry
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: selector
-    resource: src/goe/offload/transport/selector.py::select_transport_method
+    resource: repo:src/goe/offload/transport/selector.py::select_transport_method
     title: Cost-Based Offload Transport Selector
   - id: dataproc
-    resource: src/goe/offload/transport/spark/dataproc.py::OffloadTransportSparkDataprocGcloud
+    resource: repo:src/goe/offload/transport/spark/dataproc.py::OffloadTransportSparkDataprocGcloud
     title: Dataproc Serverless and Cluster Transport
 ---
 
@@ -59,8 +61,8 @@ When `OFFLOAD_TRANSPORT=AUTO` (`choose_offload_transport_method` in `src/goe/off
 
 | Mode | Implementation Class | Command Submission | Typical Workload Tier |
 | :--- | :--- | :--- | :--- |
-| **Query Import** | `OffloadTransportQueryImport` | In-process `oracledb` Arrow batches -> Parquet + `StagingStorageService` | `<= 5 GiB` (`< 1s` startup) |
-| **DuckDB** | `OffloadTransportDuckDB` | In-process `duckdb-oracle` -> `gcss://` Parquet | `5 GiB – 100 GiB` (`< 1s` startup) |
+| **Query Import** | `OffloadTransportQueryImport` | In-process `OracleArrowStreamExtractor` -> `ArrowParquetStagingWriter` + `StagingStorageService` | `<= 5 GiB` (`< 1s` startup) |
+| **DuckDB** | `OffloadTransportDuckDB` | In-process `SyncDuckDBClient` + `duckdb-oracle` -> `httpfs` Parquet | `5 GiB – 100 GiB` (`< 1s` startup) |
 | **Dataproc Serverless** | `OffloadTransportSparkBatchesGcloud` | `gcloud dataproc batches submit pyspark` | `> 100 GiB` (30–60s cold start) |
 | **Dataproc Cluster** | `OffloadTransportSparkDataprocGcloud` | `gcloud dataproc jobs submit pyspark --cluster=...` | `> 100 GiB` (5–10s pre-warmed) |
 | **Apache Livy** | `OffloadTransportSparkLivy` | HTTP `POST /sessions/{id}/statements` | Pre-warmed Spark cluster (`< 2s`) |
@@ -68,7 +70,7 @@ When `OFFLOAD_TRANSPORT=AUTO` (`choose_offload_transport_method` in `src/goe/off
 
 ## Query Import Arrow Parquet Pipeline (`src/goe/offload/transport/query_import.py`)
 
-- **Zero-Python-Row Arrow Extraction**: `OffloadTransportQueryImport` streams RDBMS batches through `extract_oracle_to_parquet()` (`OracleArrowBatchExtractor` + `ArrowParquetStagingWriter`) into Snappy-compressed local Parquet files and uploads them to cloud staging via `StagingStorageService.upload_file()` (with compatibility hooks for `self._dfs_client.copy_from_local` and `self._staging_file.get_Staging_file_name()`).
+- **Zero-Python-Row Arrow Extraction**: `OffloadTransportQueryImport` streams RDBMS batches through `OracleArrowStreamExtractor` and `ArrowParquetStagingWriter` into Parquet files and uploads them to cloud staging via `StagingStorageService.upload_file()` (with compatibility hooks for `self._dfs_client.copy_from_local` and `self._staging_file.get_Staging_file_name()`).
 - **Adaptive RDBMS Fetch Array Size**: Computes `fetch_size = min(max(100, int(10 * 1024 * 1024 / row_size)), 10_000)` based on estimated row width (`_source_table.get_max_row_size()`), targeting ~10 MiB fetch buffers bounded between `100` and `10,000` rows.
 - **Single-Pass Staging Cleanup**: `_clean_staging_area()` calls `self._dfs_client.delete(self._staging_file_dir, recursive=True)` directly.
 

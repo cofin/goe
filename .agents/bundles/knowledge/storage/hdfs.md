@@ -1,7 +1,8 @@
 ---
 type: concept
 title: HDFS & WebHDFS Storage Adapter
-description: Consolidated HdfsClient supporting CLI and WebHDFS modes, optional hdfs/requests_kerberos loading, and active NameNode discovery.
+description: Consolidated HdfsClient supporting CLI and WebHDFS modes, optional
+  hdfs/requests_kerberos loading, and active NameNode discovery.
 status: stable
 tags:
   - reference
@@ -17,7 +18,7 @@ verified:
     commit: 930a484
 sources:
   - id: hdfs-client
-    resource: src/goe/filesystem/hdfs_client.py::HdfsClient
+    resource: repo:src/goe/filesystem/hdfs_client.py::HdfsClient
     title: HDFS and WebHDFS Storage Client
 ---
 

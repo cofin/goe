@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Listener Durable Job Queue & Shared-Memory Caching
-description: Schema-qualified Oracle GOE_QUEUE_* durable job queue with Vertebra QueuePlugin and GOEWorkerRunner, cooperative cancellation, cluster heartbeats, and shm:// AsyncCacheStore ListenerCache.
+description: Schema-qualified Oracle GOE_QUEUE_* durable job queue with Vertebra
+  QueuePlugin and GOEWorkerRunner, cooperative cancellation, cluster heartbeats,
+  and shm:// AsyncCacheStore ListenerCache.
 status: stable
 tags:
   - reference
@@ -21,13 +23,13 @@ verified:
     commit: 930a484
 sources:
   - id: job-store
-    resource: src/goe/listener/jobs/store.py::create_job_store
+    resource: repo:src/goe/listener/jobs/store.py::create_job_store
     title: Schema-Qualified Oracle Queue Store and GOEQueueBackend
   - id: job-worker
-    resource: src/goe/listener/jobs/worker.py::GOEWorkerRunner
+    resource: repo:src/goe/listener/jobs/worker.py::GOEWorkerRunner
     title: Vertebra QueuePlugin, GOEWorkerRunner, and Cooperative Cancellation
   - id: listener-cache
-    resource: src/goe/listener/cache.py::ListenerCache
+    resource: repo:src/goe/listener/cache.py::ListenerCache
     title: Shared-Memory AsyncCacheStore Listener Cache and Invalidation Sink
 ---
 

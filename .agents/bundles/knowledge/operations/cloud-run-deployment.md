@@ -1,7 +1,8 @@
 ---
 type: concept
 title: Google Cloud Run & Container Deployment
-description: Container packaging with vertebra-core wheels, Cloud Run Jobs and Listener topologies, IAP auth, and pure-Rust Oracle TTC Wallet support.
+description: Container packaging with vertebra-core wheels, Cloud Run Jobs and
+  Listener topologies, IAP auth, and pure-Rust Oracle TTC Wallet support.
 status: stable
 tags:
   - reference
@@ -18,22 +19,22 @@ verified:
     commit: 930a484
 sources:
   - id: listener-cmd
-    resource: src/goe/cli/commands/listener.py::listener
+    resource: repo:src/goe/cli/commands/listener.py::listener
     title: Listener CLI and Worker Topology Commands
   - id: server-cmd
-    resource: src/goe/listener/runtime.py::build_server_launch_command
+    resource: repo:src/goe/listener/runtime.py::build_server_launch_command
     title: Vertebra Listener Server Command Builder
   - id: worker-cmd
-    resource: src/goe/listener/runtime.py::build_worker_launch_command
+    resource: repo:src/goe/listener/runtime.py::build_worker_launch_command
     title: Vertebra Listener Worker Command Builder
   - id: listener-settings
-    resource: src/goe/listener/config/application.py::ListenerSettings
+    resource: repo:src/goe/listener/config/application.py::ListenerSettings
     title: Listener Runtime and IAP Settings
   - id: cgroup-quota
-    resource: src/goe/platform/worker.py::CgroupQuota
+    resource: repo:src/goe/platform/worker.py::CgroupQuota
     title: Container Cgroup CPU and Memory Quota Detector
   - id: oracle-registry
-    resource: src/goe/persistence/registry.py::OracleDatabaseRegistry
+    resource: repo:src/goe/persistence/registry.py::OracleDatabaseRegistry
     title: Pooled SQLSpec Oracle Database Registry
 ---
 

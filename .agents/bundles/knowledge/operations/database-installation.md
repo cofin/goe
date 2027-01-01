@@ -1,7 +1,8 @@
 ---
 type: concept
 title: Database Installation & Object Lifecycle
-description: Oracle DDL scripts, user security grants, repository and durable queue tables, PL/SQL packages, and migration deltas.
+description: Oracle DDL scripts, user security grants, repository and durable
+  queue tables, PL/SQL packages, and migration deltas.
 status: stable
 tags:
   - reference
@@ -17,10 +18,10 @@ verified:
     commit: 930a484
 sources:
   - id: ora-repo
-    resource: src/goe/persistence/oracle/oracle_repository.py::OracleRepositoryService
+    resource: repo:src/goe/persistence/oracle/oracle_repository.py::OracleRepositoryService
     title: Oracle Repository Service
   - id: queue-store
-    resource: src/goe/listener/jobs/store.py::create_job_store
+    resource: repo:src/goe/listener/jobs/store.py::create_job_store
     title: Oracle Durable Job Queue Store
 ---
 

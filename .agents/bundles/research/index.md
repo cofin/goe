@@ -1,8 +1,3 @@
----
-title: "Research Registry"
-description: "Index of technical research and architectural evaluations conducted for the Gluent Offload Engine."
----
-
 # Research Registry
 
 This directory holds active primary-source research notes before they are promoted into permanent [System Knowledge](../knowledge/index.md) and [Architectural Decision Records](../knowledge/decisions/index.md).

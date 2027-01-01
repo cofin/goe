@@ -1,7 +1,10 @@
 ---
 type: concept
 title: DuckDB 2.0 & duckdb-oracle Offload Transport
-description: Zero-JVM DuckDB 2.0 transport engine backed by vertebra._duckdb.SyncDuckDBClient, vertebra.db.adapters.duckdb.DuckDBConfig, cgroup resource clamping, cofin/duckdb-oracle, and core httpfs secrets with SyncGcsBearerSecretProvider.
+description: Zero-JVM DuckDB 2.0 transport engine backed by
+  vertebra._duckdb.SyncDuckDBClient, vertebra.db.adapters.duckdb.DuckDBConfig,
+  cgroup resource clamping, cofin/duckdb-oracle, and core httpfs secrets with
+  SyncGcsBearerSecretProvider.
 status: stable
 tags:
   - transport
@@ -20,16 +23,16 @@ verified:
     commit: 930a484
 sources:
   - id: duckdb-engine
-    resource: src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
+    resource: repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
     title: DuckDB 2.0 Session and Cloud Secret Engine
   - id: oracle-pushdown
-    resource: src/goe/offload/transport/duckdb/oracle_pushdown.py::OracleExtensionTransport
+    resource: repo:src/goe/offload/transport/duckdb/oracle_pushdown.py::OracleExtensionTransport
     title: Oracle Extension Pushdown Planner and Fallback Router
   - id: parquet-writer
-    resource: src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter
+    resource: repo:src/goe/offload/transport/duckdb/parquet_writer.py::DuckDBParquetWriter
     title: DuckDB Parquet Copy Writer and Manifest Verifier
   - id: duckdb-transport
-    resource: src/goe/offload/transport/duckdb_transport.py::OffloadTransportDuckDB
+    resource: repo:src/goe/offload/transport/duckdb_transport.py::OffloadTransportDuckDB
     title: DuckDB Offload Transport Implementation
 ---
 

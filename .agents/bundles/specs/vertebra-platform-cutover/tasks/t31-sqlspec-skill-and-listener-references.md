@@ -3,7 +3,10 @@ type: Task
 id: "vertebra-platform-cutover:t31"
 chapter_id: null
 title: "Sync SQLSpec Skill and Listener Checklists"
-description: "Update sqlspec-and-sql-ast/SKILL.md, listener-and-observability/references/patterns-and-seams.md, and review-listener-and-observability/references/checklist.md for Vertebra Oracle TTC, PL/SQL UDTs, MSSQL TDS, and native Listener checks."
+description: "Update sqlspec-and-sql-ast/SKILL.md,
+  listener-and-observability/references/patterns-and-seams.md, and
+  review-listener-and-observability/references/checklist.md for Vertebra Oracle
+  TTC, PL/SQL UDTs, MSSQL TDS, and native Listener checks."
 worksheet_format: compact
 status: stable
 state: completed
@@ -14,8 +17,10 @@ depends_on:
   - "vertebra-platform-cutover:t27"
 read_set:
   - ".agents/skills/sqlspec-and-sql-ast/SKILL.md:1-50"
-  - ".agents/skills/listener-and-observability/references/patterns-and-seams.md:1-90"
-  - ".agents/skills/review-listener-and-observability/references/checklist.md:1-90"
+  - ".agents/skills/listener-and-observability/references/patterns-and-seams.md\
+    :1-90"
+  - ".agents/skills/review-listener-and-observability/references/checklist.md:1\
+    -90"
 files:
   - .agents/skills/sqlspec-and-sql-ast/SKILL.md
   - .agents/skills/listener-and-observability/references/patterns-and-seams.md
@@ -32,10 +37,10 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: oracle-registry
-    resource: "src/goe/persistence/registry.py::OracleDatabaseRegistry"
+    resource: "repo:src/goe/persistence/registry.py::OracleDatabaseRegistry"
     title: "Pooled SQLSpec Oracle Database Registry"
   - id: mssql-fe
-    resource: "src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi"
+    resource: "repo:src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi"
     title: "Microsoft SQL Server Frontend API"
 tags:
   - skills

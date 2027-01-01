@@ -1,8 +1,8 @@
 # Review Checklist: SQLSpec Data Layer, SQLGlot AST Seam & Predicates (`SQL`)
 
-## `SQL-01`: Strict `sqlglot-boundary` & `oracledb-boundary` Isolation
+## `SQL-01`: Strict `sqlglot-boundary`, `oracledb-boundary` & `retired-sdk-boundary` Isolation
 
-No module outside `src/goe/offload/sql_ast/` and `src/goe/offload/predicates/` imports `sqlglot`, and no module outside `src/goe/persistence/oracle/`, `src/goe/offload/oracle/`, and `src/goe/persistence/registry.py` imports `oracledb`.
+No module outside `src/goe/offload/sql_ast/` and `src/goe/offload/predicates/` imports `sqlglot`; no module outside `src/goe/persistence/oracle/`, `src/goe/offload/oracle/`, `src/goe/offload/transport/arrow_extractor.py`, and `src/goe/persistence/registry.py` imports `oracledb` or `vertebra._oracle`; and retired SDKs (`mssql_python`, `pyodbc`, `duckdb`) remain forbidden.
 
 ## `SQL-02`: Pooled `OracleDatabaseRegistry` & Shared `SQLFileLoader`
 

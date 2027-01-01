@@ -1,8 +1,3 @@
----
-title: Project Patterns & Conventions
-description: Architectural patterns, utility conventions, CLI standards, offload invariants, and skill routing
----
-
 # Project Patterns & Conventions
 
 <!-- truth: start -->

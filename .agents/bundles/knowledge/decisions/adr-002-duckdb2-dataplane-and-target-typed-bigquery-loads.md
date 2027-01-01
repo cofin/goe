@@ -1,7 +1,9 @@
 ---
 type: decision
-title: "ADR-002: DuckDB 2.0 Data Plane, Arrow Parquet Extraction & Direct BigQuery Loads"
-description: Standardize local data transport on DuckDB 2.0 (oracle + httpfs) and PyArrow Parquet staging with direct target-typed BigQuery load jobs.
+title: "ADR-002: DuckDB 2.0 Data Plane, Arrow Parquet Extraction & Direct
+  BigQuery Loads"
+description: Standardize local data transport on DuckDB 2.0 (oracle + httpfs)
+  and PyArrow Parquet staging with direct target-typed BigQuery load jobs.
 status: stable
 tags:
   - decision
@@ -10,21 +12,21 @@ tags:
   - pyarrow
   - bigquery
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: duckdb-engine
-    resource: src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
+    resource: repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
     title: DuckDB 2.0 Session and Cloud Secret Engine
   - id: arrow-extractor
-    resource: src/goe/offload/transport/arrow_extractor.py::extract_oracle_to_parquet
-    title: Oracle PyArrow Batch Extractor to Parquet
+    resource: repo:src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor
+    title: Oracle PyArrow Stream Extractor
   - id: bq-ingest
-    resource: src/goe/offload/bigquery/ingest_strategy.py::BigQueryLoadJobIngestStrategy
+    resource: repo:src/goe/offload/bigquery/ingest_strategy.py::GcsLoadJobStrategy
     title: Direct BigQuery Load Job Ingest Strategy
 ---
 
@@ -32,7 +34,7 @@ sources:
 
 <!-- truth: start -->
 - **Status**: Accepted (`stable`).
-- **Decision**: Use `duckdb>=2.0.0` (`DuckDBEngine` with signed community `oracle` extension + built-in `httpfs` `TEMPORARY SECRET` over `gs://`/`s3://`/`abfss://`) for medium tables (`5 GiB < size <= 100 GiB`), PyArrow Parquet streaming (`extract_oracle_to_parquet`) for `QUERY_IMPORT` (`<= 5 GiB`), and `BigQueryLoadJobIngestStrategy` (`load_table_from_uri` with `DecimalTargetType.NUMERIC`/`BIGNUMERIC`) as the default BigQuery ingestion path.[^duckdb-engine][^arrow-extractor][^bq-ingest]
+- **Decision**: Use embedded DuckDB 2.0 via `vertebra._duckdb.SyncDuckDBClient` (`DuckDBEngine` with signed community `oracle` extension + built-in `httpfs` `TEMPORARY SECRET` over `gs://`/`s3://`/`abfss://`) for medium tables (`5 GiB < size <= 100 GiB`), PyArrow streaming (`OracleArrowStreamExtractor` + `ArrowParquetStagingWriter`) for `QUERY_IMPORT` (`<= 5 GiB`), and `GcsLoadJobStrategy` / `DirectArrowUploadStrategy` / `StorageWriteStreamStrategy` (`select_bigquery_ingest_strategy`) as BigQuery ingestion paths.[^duckdb-engine][^arrow-extractor][^bq-ingest]
 <!-- truth: end -->
 
 ## Context
@@ -51,8 +53,8 @@ Previously, GOE staged Avro or string-typed Parquet files, created an external s
 
 - `GCP_AUTO_TRANSPORT_METHODS` selects `QUERY_IMPORT` (`<= 5 GiB`), `DUCKDB` (`5 GiB < size <= 100 GiB`), and Spark (`> 100 GiB`) automatically based on estimated source bytes.
 - `DuckDBEngine` clamps `memory_limit` to 75% of `CgroupQuota.detect()` and configures `CREATE OR REPLACE TEMPORARY SECRET` for Oracle and cloud storage (`gs://`, `s3://`, `abfss://`).[^duckdb-engine]
-- `BigQueryLoadJobIngestStrategy` loads staged Parquet directly with `DecimalTargetType.NUMERIC` and `DecimalTargetType.BIGNUMERIC`, while `BigQueryExternalTableIngestStrategy` remains available when `--bigquery-load-table-mode=EXTERNAL` or synthetic partition expressions require SQL projection.[^bq-ingest]
+- `GcsLoadJobStrategy` loads staged Parquet URIs via `load_table_from_uri` (`DecimalTargetType.NUMERIC`/`BIGNUMERIC`), `DirectArrowUploadStrategy` and `StorageWriteStreamStrategy` stream Arrow IPC payloads through `vertebra._bigquery.SyncBigQueryClient.append_arrow(..., mode="pending")`, and `--bigquery-load-table-mode=EXTERNAL` remains available when synthetic partition expressions require SQL projection.[^bq-ingest]
 
 [^duckdb-engine]: `src/goe/offload/transport/duckdb/engine.py::DuckDBEngine` — DuckDB 2.0 session, cgroup memory clamping, and `TEMPORARY SECRET` configuration.
-[^arrow-extractor]: `src/goe/offload/transport/arrow_extractor.py::extract_oracle_to_parquet` — Streaming Oracle-to-PyArrow Parquet batch extractor.
-[^bq-ingest]: `src/goe/offload/bigquery/ingest_strategy.py::BigQueryLoadJobIngestStrategy` — Direct `load_table_from_uri` BigQuery Parquet ingestion strategy.
+[^arrow-extractor]: `src/goe/offload/transport/arrow_extractor.py::OracleArrowStreamExtractor` — Streaming Oracle-to-PyArrow `RecordBatchReader` extractor (`VTBARROW` + fallback paths).
+[^bq-ingest]: `src/goe/offload/bigquery/ingest_strategy.py::GcsLoadJobStrategy` — Direct `load_table_from_uri` BigQuery Parquet ingestion strategy (paired with `DirectArrowUploadStrategy` and `StorageWriteStreamStrategy`).

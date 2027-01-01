@@ -15,7 +15,7 @@
 - **Directive**: DO NOT FLAG `bind_lazy_imports(__name__, _LAZY_IMPORTS)` at the start of Click command callbacks.
 - **Rationale**: Calling `bind_lazy_imports` at callback entry populates `globals()` lazily on command execution while skipping symbols already patched into `module.__dict__` by unit tests.
 
-## `FP-ORCH-04`: DO NOT FLAG `CompositeExecutionSink` swallowing non-critical secondary sink exceptions
+## `FP-ORCH-04`: DO NOT FLAG `ConsoleSink` suppressing `OSError` / flush errors on broken stdout pipes
 
-- **Directive**: DO NOT FLAG `CompositeExecutionSink` swallowing non-critical secondary sink exceptions.
-- **Rationale**: `CompositeExecutionSink` (`src/goe/orchestration/sinks.py`) intentionally isolates secondary telemetry/cache sink errors so primary `RepositoryStepSink` persistence is never aborted.
+- **Directive**: DO NOT FLAG `ConsoleSink._write_line` latching `_stdout_in_error = True` on `OSError` or `ConsoleSink.close()` ignoring flush exceptions.
+- **Rationale**: `ConsoleSink` (`src/goe/orchestration/sinks.py`) intentionally isolates broken terminal/pipe errors so active offload persistence in `RepositoryStepSink` and `LogFileSink` is never aborted.

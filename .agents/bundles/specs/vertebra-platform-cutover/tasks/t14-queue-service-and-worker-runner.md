@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t14"
 chapter_id: null
 title: "Register QueueService Task and WorkerRunner Lanes"
-description: "Refactor worker.py onto Vertebra QueueService, QueuePlugin, and WorkerRunner with consumer_group='goe-workers', stream_prefix='goe:queue', SIGTERM release_job drain, and ListenerCache invalidation."
+description: "Refactor worker.py onto Vertebra QueueService, QueuePlugin, and
+  WorkerRunner with consumer_group='goe-workers', stream_prefix='goe:queue',
+  SIGTERM release_job drain, and ListenerCache invalidation."
 worksheet_format: compact
 status: stable
 state: completed
@@ -32,7 +34,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: job-worker
-    resource: "src/goe/listener/jobs/worker.py::DurableJobWorker"
+    resource: "repo:src/goe/listener/jobs/worker.py::DurableJobWorker"
     title: "Listener Background Job Worker and Cancel Sink"
 tags:
   - listener

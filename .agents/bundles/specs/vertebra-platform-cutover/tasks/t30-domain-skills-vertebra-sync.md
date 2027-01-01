@@ -3,7 +3,10 @@ type: Task
 id: "vertebra-platform-cutover:t30"
 chapter_id: null
 title: "Sync Listener and Dataplane Domain Skills"
-description: "Update listener-and-observability, review-listener-and-observability, and offload-backends-and-dataplane SKILL.md files for native Vertebra, GOE_QUEUE_*, SyncObjectStore, SyncDuckDBClient, and SyncBigQueryClient."
+description: "Update listener-and-observability,
+  review-listener-and-observability, and offload-backends-and-dataplane SKILL.md
+  files for native Vertebra, GOE_QUEUE_*, SyncObjectStore, SyncDuckDBClient, and
+  SyncBigQueryClient."
 worksheet_format: compact
 status: stable
 state: completed
@@ -33,10 +36,10 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-app
-    resource: "src/goe/listener/app.py::create_app"
+    resource: "repo:src/goe/listener/app.py::create_app"
     title: "GOE Listener Application Factory"
   - id: duckdb-engine
-    resource: "src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
+    resource: "repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine"
     title: "DuckDB 2.0 Session and Cloud Secret Engine"
 tags:
   - skills

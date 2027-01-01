@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t11"
 chapter_id: null
 title: "Replace Listener Runtime Check and Server Settings"
-description: "Delete vertebra_gate.py, implement src/goe/listener/runtime.py for vtb server/worker verification and launch commands, and update ListenerSettings with to_server_env and shm/IAP/worker fields."
+description: "Delete vertebra_gate.py, implement src/goe/listener/runtime.py for
+  vtb server/worker verification and launch commands, and update
+  ListenerSettings with to_server_env and shm/IAP/worker fields."
 worksheet_format: compact
 status: stable
 state: completed
@@ -37,7 +39,7 @@ sources:
     resource: "src/goe/listener/vertebra_gate.py::verify_vertebra_runtime_gate"
     title: "Legacy Vertebra ASGI Release Verification"
   - id: listener-cfg
-    resource: "src/goe/listener/config/application.py::ListenerSettings"
+    resource: "repo:src/goe/listener/config/application.py::ListenerSettings"
     title: "Immutable Listener Configuration Settings"
 tags:
   - listener

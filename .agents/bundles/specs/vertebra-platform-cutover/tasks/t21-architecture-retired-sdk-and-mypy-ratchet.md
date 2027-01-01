@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t21"
 chapter_id: null
 title: "Enforce Retired-SDK Check and Listener Mypy"
-description: "Add retired-sdk-boundary and updated oracledb-boundary rules in tools/verify_architecture.py, update architecture_baseline.toml, and enable strict mypy on goe.listener.*."
+description: "Add retired-sdk-boundary and updated oracledb-boundary rules in
+  tools/verify_architecture.py, update architecture_baseline.toml, and enable
+  strict mypy on goe.listener.*."
 worksheet_format: compact
 status: stable
 state: completed
@@ -42,10 +44,10 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: arch-check
-    resource: "tools/verify_architecture.py::scan_paths"
+    resource: "repo:tools/verify_architecture.py::scan_paths"
     title: "AST and Token Architecture Boundary Verifier"
   - id: pyproject
-    resource: "pyproject.toml::project"
+    resource: "repo:pyproject.toml::project"
     title: "GOE Build System and Strict Mypy Overrides"
 tags:
   - architecture

@@ -1,7 +1,8 @@
 ---
 type: concept
 title: Spark Task Listener Architecture
-description: Custom Scala GOETaskListener, metric capture, Log4j scraping, and cross-compilation matrices.
+description: Custom Scala GOETaskListener, metric capture, Log4j scraping, and
+  cross-compilation matrices.
 status: stable
 tags:
   - reference
@@ -17,7 +18,7 @@ verified:
     commit: 02b9409
 sources:
   - id: spark-sbt
-    resource: tools/spark-listener/build.sbt
+    resource: repo:tools/spark-listener/build.sbt
     title: Scala GOETaskListener Build Definition
 ---
 

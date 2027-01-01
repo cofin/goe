@@ -1,7 +1,9 @@
 ---
 type: product
 title: Technology Stack
-description: Core programming languages, Vertebra companion runtimes, database drivers, SQL AST engines, cloud backends, storage, and standalone packaging for GOE.
+description: Core programming languages, Vertebra companion runtimes, database
+  drivers, SQL AST engines, cloud backends, storage, and standalone packaging
+  for GOE.
 status: stable
 tags:
   - product
@@ -17,22 +19,22 @@ verified:
     commit: 930a484
 sources:
   - id: pyproject
-    resource: pyproject.toml::project
+    resource: repo:pyproject.toml::project
     title: Project Metadata and Dependency Specification
   - id: ora-registry
-    resource: src/goe/persistence/registry.py::OracleDatabaseRegistry
+    resource: repo:src/goe/persistence/registry.py::OracleDatabaseRegistry
     title: Pooled SQLSpec Oracle Database Registry
   - id: dialect-engine
-    resource: src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
+    resource: repo:src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
     title: Multi-Dialect SQLGlot AST Engine
   - id: duckdb-engine
-    resource: src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
+    resource: repo:src/goe/offload/transport/duckdb/engine.py::DuckDBEngine
     title: DuckDB 2.0 Session and Cloud Secret Engine
   - id: listener-app
-    resource: src/goe/listener/app.py::create_app
+    resource: repo:src/goe/listener/app.py::create_app
     title: Native Vertebra Listener Application Factory
   - id: scie-builder
-    resource: tools/build_scie.py::build_scie
+    resource: repo:tools/build_scie.py::build_scie
     title: Standalone scie-jump Executable Builder
 ---
 

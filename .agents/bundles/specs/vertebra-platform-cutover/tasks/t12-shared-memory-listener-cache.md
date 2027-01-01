@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t12"
 chapter_id: null
 title: "Back ListenerCache with Shared-Memory AsyncCacheStore"
-description: "Replace OrderedDict storage in ListenerCache with vertebra.cache.AsyncCacheStore over shm://goe-listener-cache (with memory:// and valkey:// support) and cross-worker namespace invalidation."
+description: "Replace OrderedDict storage in ListenerCache with
+  vertebra.cache.AsyncCacheStore over shm://goe-listener-cache (with memory://
+  and valkey:// support) and cross-worker namespace invalidation."
 worksheet_format: compact
 status: stable
 state: completed
@@ -29,7 +31,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: listener-cache
-    resource: "src/goe/listener/cache.py::ListenerCache"
+    resource: "repo:src/goe/listener/cache.py::ListenerCache"
     title: "Listener Cache and Execution Event Invalidation Sink"
 tags:
   - listener

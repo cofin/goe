@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t03"
 chapter_id: null
 title: "Migrate StagingStorageService to SyncObjectStore"
-description: "Replace boto3, google-cloud-storage, and azure-storage-blob in StagingStorageService with vertebra.storage.SyncObjectStore and ObjectStoreBackend across all cloud and local schemes."
+description: "Replace boto3, google-cloud-storage, and azure-storage-blob in
+  StagingStorageService with vertebra.storage.SyncObjectStore and
+  ObjectStoreBackend across all cloud and local schemes."
 worksheet_format: compact
 status: stable
 state: completed
@@ -33,7 +35,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: storage-service
-    resource: "src/goe/filesystem/storage_service.py::StagingStorageService"
+    resource: "repo:src/goe/filesystem/storage_service.py::StagingStorageService"
     title: "Multicloud Staging Storage Service"
 tags:
   - storage

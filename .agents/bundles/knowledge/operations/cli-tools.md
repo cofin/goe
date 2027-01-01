@@ -1,7 +1,9 @@
 ---
 type: concept
 title: CLI Utilities Reference
-description: Command-line reference for offload, connect, validate, sync, report, logmgr, and listener (Vertebra server, durable worker, and MCP stdio/bridge/inspect) tools.
+description: Command-line reference for offload, connect, validate, sync,
+  report, logmgr, and listener (Vertebra server, durable worker, and MCP
+  stdio/bridge/inspect) tools.
 status: stable
 tags:
   - reference
@@ -18,16 +20,16 @@ verified:
     commit: 930a484
 sources:
   - id: cli-main
-    resource: src/goe/cli/main.py::cli
+    resource: repo:src/goe/cli/main.py::cli
     title: Root GOE Rich-Click Command Group
   - id: connect-runner
-    resource: src/goe/connect/runner.py::ConnectRunner
+    resource: repo:src/goe/connect/runner.py::ConnectRunner
     title: Concurrent Pre-Flight Connectivity Runner
   - id: report-svc
-    resource: src/goe/report/service.py::StatusReportService
+    resource: repo:src/goe/report/service.py::StatusReportService
     title: DuckDB Rollup Offload Status Report Service
   - id: listener-cmd
-    resource: src/goe/cli/commands/listener.py::listener
+    resource: repo:src/goe/cli/commands/listener.py::listener
     title: Listener CLI Command Group
 ---
 

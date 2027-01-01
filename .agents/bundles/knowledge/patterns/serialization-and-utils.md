@@ -1,7 +1,8 @@
 ---
 type: pattern
 title: Serialization & Utility Re-Export Patterns
-description: High-performance msgspec.Struct serialization and sqlspec.utils re-export conventions across src/goe/util/.
+description: High-performance msgspec.Struct serialization and sqlspec.utils
+  re-export conventions across src/goe/util/.
 status: stable
 tags:
   - pattern
@@ -10,21 +11,21 @@ tags:
   - sqlspec
   - utilities
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: goe-typing
-    resource: src/goe/typing.py::FrozenBaseStruct
+    resource: repo:src/goe/typing.py::FrozenBaseStruct
     title: Canonical GC-Free msgspec Struct Bases
   - id: serializers
-    resource: src/goe/serializers.py::encode_json
+    resource: repo:src/goe/serializers.py::encode_json
     title: Centralized msgspec JSON Serializer Utilities
   - id: options
-    resource: src/goe/config/options.py::OffloadOperationOptions
+    resource: repo:src/goe/config/options.py::OffloadOperationOptions
     title: Typed Command Option Structs
 ---
 
@@ -45,7 +46,7 @@ sources:
   - `src/goe/util/module_loader.py`: `import_string`, `module_to_os_path`, `ensure_optional_dependency`, `import_optional_dependency`, and `MissingOptionalDependencyError` (inherits from `(OffloadException, ModuleNotFoundError)`).
   - `src/goe/util/string_utils.py`: `camel_to_snake`, `snake_to_camel`, `camel_to_kebab`, `kebab_to_pascal`, plus GOE formatting/redaction/size-parsing helpers.
   - `src/goe/util/concurrency.py`: `async_`, `await_`, `ensure_async_`, `run_`, `CapacityLimiter`, `Portal`, `get_global_portal`, and context-preserving `parallel_map`.
-  - `src/goe/util/subprocess_utils.py`: `run_os_cmd`, `SubprocessError`, and `format_shell_cmd`.
+  - `src/goe/util/subprocess_utils.py`: `run_checked_cmd`, `CommandResult`, and `SubprocessExecutionError`.
 - `src/goe/platform/worker.py` & `src/goe/platform/locking.py`: Host/CPU/memory inspection and `OrchestrationLock` (`filelock` in `$OFFLOAD_HOME/run/`).
 
 ## Declarative Settings & Option Registry (`src/goe/config/settings.py`, `src/goe/config/option_registry.py`, `src/goe/config/options.py`)

@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Google Cloud BigQuery Backend Adapter
-description: BigQuery REST control plane via google-cloud-bigquery and google-cloud-kms, SyncBigQueryClient Arrow ingest and VTBARROW reads, CachedBackendCatalog, and OpenTelemetry spans/metrics.
+description: BigQuery REST control plane via google-cloud-bigquery and
+  google-cloud-kms, SyncBigQueryClient Arrow ingest and VTBARROW reads,
+  CachedBackendCatalog, and OpenTelemetry spans/metrics.
 status: stable
 tags:
   - backends
@@ -19,16 +21,16 @@ verified:
     commit: 930a484
 sources:
   - id: bq-api
-    resource: src/goe/offload/bigquery/bigquery_backend_api.py::BackendBigQueryApi
+    resource: repo:src/goe/offload/bigquery/bigquery_backend_api.py::BackendBigQueryApi
     title: BigQuery Backend API Adapter
   - id: bq-table
-    resource: src/goe/offload/bigquery/bigquery_backend_table.py::BackendBigQueryTable
+    resource: repo:src/goe/offload/bigquery/bigquery_backend_table.py::BackendBigQueryTable
     title: BigQuery Backend Table Adapter
   - id: bq-ingest
-    resource: src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStreamStrategy
+    resource: repo:src/goe/offload/bigquery/ingest_strategy.py::StorageWriteStreamStrategy
     title: BigQuery Data Ingestion Strategies
   - id: gcp-creds
-    resource: src/goe/config/gcp_credentials.py::build_gcp_auth_options
+    resource: repo:src/goe/config/gcp_credentials.py::build_gcp_auth_options
     title: Unified GCP ADC, Token Cache, and Impersonation Resolver
 ---
 

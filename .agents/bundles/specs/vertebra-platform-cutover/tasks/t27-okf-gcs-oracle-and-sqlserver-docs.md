@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t27"
 chapter_id: null
 title: "Sync GCS, Oracle, and SQL Server Docs"
-description: "Update storage/gcs.md, frontends/oracle.md, and frontends/sqlserver.md for SyncObjectStore, SyncGcpTokenCache, pure-Rust Oracle TTC + PL/SQL UDTs, and pure-Rust MSSQLSyncConfig."
+description: "Update storage/gcs.md, frontends/oracle.md, and
+  frontends/sqlserver.md for SyncObjectStore, SyncGcpTokenCache, pure-Rust
+  Oracle TTC + PL/SQL UDTs, and pure-Rust MSSQLSyncConfig."
 worksheet_format: compact
 status: stable
 state: completed
@@ -32,13 +34,13 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: storage-service
-    resource: "src/goe/filesystem/storage_service.py::StagingStorageService"
+    resource: "repo:src/goe/filesystem/storage_service.py::StagingStorageService"
     title: "Multicloud Staging Storage Service"
   - id: oracle-registry
-    resource: "src/goe/persistence/registry.py::OracleDatabaseRegistry"
+    resource: "repo:src/goe/persistence/registry.py::OracleDatabaseRegistry"
     title: "Pooled SQLSpec Oracle Database Registry"
   - id: mssql-fe
-    resource: "src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi"
+    resource: "repo:src/goe/offload/microsoft/mssql_frontend_api.py::MSSQLFrontendApi"
     title: "Microsoft SQL Server Frontend API"
 tags:
   - docs

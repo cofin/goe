@@ -1,7 +1,8 @@
 ---
 type: pattern
 title: Data Offload, Canonical Typing & Storage Gotchas
-description: Three-tier column mapping, snapshot-consistent extraction, staged ingestion, AST/predicate boundaries, and RDBMS type sampling gotchas.
+description: Three-tier column mapping, snapshot-consistent extraction, staged
+  ingestion, AST/predicate boundaries, and RDBMS type sampling gotchas.
 status: stable
 tags:
   - pattern
@@ -10,21 +11,21 @@ tags:
   - storage
   - gotchas
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: column-spec
-    resource: src/goe/offload/schema/column_spec.py::ColumnSpec
+    resource: repo:src/goe/offload/schema/column_spec.py::ColumnSpec
     title: Immutable Canonical ColumnSpec
   - id: backend-cap
-    resource: src/goe/offload/backend_capabilities.py::BackendCapabilities
+    resource: repo:src/goe/offload/backend_capabilities.py::BackendCapabilities
     title: Declarative Backend Capability Profiles
   - id: pipeline
-    resource: src/goe/orchestration/pipeline.py::OffloadPipeline
+    resource: repo:src/goe/orchestration/pipeline.py::OffloadPipeline
     title: Stateless 4-Stage Offload Pipeline
 ---
 
@@ -44,9 +45,9 @@ sources:
 - **Composable Backend Capabilities, Catalog Cache & Ingest Strategies**: Every backend API exposes an immutable `BackendCapabilities` profile (`src/goe/offload/backend_capabilities.py`), caches table/column/partition/size metadata in `CachedBackendCatalog` (`src/goe/offload/backend_catalog_cache.py`) with write-through DDL/load invalidation and batch `warm_schema(db_name)` pre-warming, and delegates staged cast validation and final merges to `StagingLoadService` and `FinalTableMerger` (`src/goe/offload/backend_services.py`) or BigQuery's `BigQueryIngestStrategy` (`src/goe/offload/bigquery/ingest_strategy.py`).
 - **Two-Phase Staged Ingestion**: Parallel extraction writes Avro or Snappy-compressed Parquet files to cloud staging storage (`gs://`, `s3a://`, `abfss://`, `hdfs://`), followed by an atomic target load (`LOAD DATA` / `COPY INTO` / `INSERT ... SELECT`) and automatic staging cleanup.
 - **Strict SQL AST & Predicate IR Boundary**: All SQL DDL/DML, Oracle `PARTITION` / `SUBPARTITION` / `AS OF SCN :scn` extraction queries, batched 64-aggregate cross-DB validation queries (`src/goe/validate/`), and `SchemaSyncService` `ALTER TABLE` statements (`src/goe/sync/differ.py`) are built through `DialectSqlEngine` (`src/goe/offload/sql_ast/`) and `PredicateCompiler` (`src/goe/offload/predicates/`), keeping `sqlglot` imports out of orchestration and adapter modules (`[sqlglot-boundary] files = []` in `tools/architecture_baseline.toml`).
-- **Zero-Python-Row Columnar Transport & Unified Cloud Storage**: Local extractions use either `OffloadTransportDuckDB` (`src/goe/offload/transport/duckdb/` over `sqlspec.adapters.duckdb.DuckDBConfig` with cgroup v1/v2 75% memory clamping) or `OffloadTransportQueryImport` (`src/goe/offload/transport/query_import.py` and `src/goe/offload/staging/arrow_writers.py` streaming Arrow `RecordBatch`es to Snappy Parquet with differential schema/row/value parity), and stage objects via `StagingStorageService` (`src/goe/filesystem/storage_service.py` over `sqlspec.storage` with bounded `max_results=2` directory prefix checks and 1,000-key batch deletes).
-- **Stateless 4-Stage Pipeline & Per-Execution Context**: Every offload runs with an isolated `ExecutionContext` (`src/goe/orchestration/context.py`) and `ExecutionSink` (`src/goe/orchestration/sinks.py`) through `OffloadPipeline` (`DiscoveryStage` $\to$ `BoundaryStage` $\to$ `PlanResolutionStage` $\to$ `OffloadPlanExecutor` in `src/goe/orchestration/stages/`), passing immutable `DiscoveryResult`, `BoundaryResult`, and `OffloadPlan` structs without mutating module-level globals (`options`, `log_fh`, `suppress_stdout_override`, `ts`).
-- **Durable Listener Job Queue, Bounded Cache & Vertebra Runtime**: The Listener persists offload jobs in `GOE_LISTENER_JOBS` and worker heartbeats in `GOE_LISTENER_ENDPOINTS` via `OracleJobStore` (`FOR UPDATE SKIP LOCKED` + `cursor.fetchmany(limit)` + cooperative `CANCEL_REQUESTED` cancellation via `_CooperativeCancelSink`) backed by `OracleDatabaseRegistry.for_options(config)` in `src/goe/listener/jobs/store.py`, executes jobs via `DurableJobWorker` (`src/goe/listener/jobs/worker.py`), coalesces concurrent catalog/execution reads via bounded LRU + singleflight `ListenerCache` (`src/goe/listener/cache.py`), enforces handler-level `MCPInputRequiredResult` MRTR + HMAC-SHA256 `ConfirmationGate` tokens on mutating MCP `execute_offload` and `apply_schema_sync` calls (`src/goe/listener/mcp.py`), exposes `goe://` resources (`GOEResourcesController`), prompts (`GOEPromptController`), operational skills (`MCPSkillsConfig`), and `goe listener mcp {stdio,bridge,inspect}` CLI commands, and validates the Vertebra ASGI runtime (`verify_vertebra_runtime_gate` in `src/goe/listener/vertebra_gate.py`) before launching `vertebra run goe.listener.asgi:app`.
+- **Zero-Python-Row Columnar Transport & Unified Cloud Storage**: Local extractions use either `OffloadTransportDuckDB` (`src/goe/offload/transport/duckdb/` over `vertebra._duckdb.SyncDuckDBClient` with cgroup v1/v2 75% memory clamping) or `OffloadTransportQueryImport` (`src/goe/offload/transport/query_import.py`, `OracleArrowStreamExtractor`, and `ArrowParquetStagingWriter` streaming Arrow `RecordBatch`es to Parquet with schema/row/value parity), and stage objects via `StagingStorageService` (`src/goe/filesystem/storage_service.py` over `vertebra.storage.SyncObjectStore` and `ObjectStoreBackend` with `limit=2` prefix checks and 1,000-key batch deletes).
+- **Stateless 4-Stage Pipeline & Per-Execution Context**: Every offload runs with an isolated `ExecutionContext` (`src/goe/orchestration/context.py`) and `ExecutionSink` (`src/goe/orchestration/sinks.py`) through `OffloadPipeline` (`DiscoveryStage` $\to$ `BoundaryResolutionStage` $\to$ `PlanResolutionStage` $\to$ `OffloadPlanExecutor` in `src/goe/orchestration/stages/`), passing immutable `DiscoveryResult`, `BoundaryResult`, and `OffloadPlan` structs without mutating module-level globals (`options`, `log_fh`, `suppress_stdout_override`, `ts`).
+- **Durable Listener Job Queue, Shared-Memory Cache & Native Vertebra Runtime**: The Listener persists offload jobs in `GOE_QUEUE_JOBS`, leases in `GOE_QUEUE_LEASES`, active table locks in `GOE_QUEUE_UNIQUE_KEYS`, and heartbeats in `GOE_LISTENER_ENDPOINTS` via `GOEOracleQueueStore` / `GOEAsyncOracleQueueStore` (`FOR UPDATE SKIP LOCKED` + `cursor.fetchmany(limit)` + cooperative `CANCEL_REQUESTED` cancellation via `_CooperativeCancelSink`) backed by `OracleDatabaseRegistry` in `src/goe/listener/jobs/store.py`, executes jobs via `QueuePlugin` / `GOEWorkerRunner` (`src/goe/listener/jobs/worker.py`), coalesces concurrent catalog/execution reads via `AsyncCacheStore`-backed `ListenerCache` (`shm://goe-listener-cache` in `src/goe/listener/cache.py`), enforces `ConfirmationGate` (`MCPInputRequired` MRTR or signed HMAC-SHA256 `confirmation_token`) on mutating MCP calls (`src/goe/listener/mcp.py`), exposes `goe://` resources (`GOEResourcesController`), prompts (`GOEPromptController`), operational skills (`MCPSkillsConfig`), and `goe listener mcp {stdio,bridge,inspect}` CLI commands, and verifies the Vertebra runtime (`verify_listener_runtime` in `src/goe/listener/runtime.py`) before launching `vtb run goe.listener.app:create_app`.
 
 ## Gotchas & Defenses
 

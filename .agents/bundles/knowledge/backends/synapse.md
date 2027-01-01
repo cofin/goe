@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Azure Synapse Analytics Backend Adapter
-description: Pure-Rust Vertebra SQLSpec MSSQLSyncConfig connectivity with Entra FEDAUTH, SYNAPSE_CAPABILITIES, CachedBackendCatalog, PolyBase staging, clustered columnstore indexing, and distributions.
+description: Pure-Rust Vertebra SQLSpec MSSQLSyncConfig connectivity with Entra
+  FEDAUTH, SYNAPSE_CAPABILITIES, CachedBackendCatalog, PolyBase staging,
+  clustered columnstore indexing, and distributions.
 status: stable
 tags:
   - reference
@@ -19,10 +21,10 @@ verified:
     commit: 930a484
 sources:
   - id: syn-api
-    resource: src/goe/offload/microsoft/synapse_backend_api.py::BackendSynapseApi
+    resource: repo:src/goe/offload/microsoft/synapse_backend_api.py::BackendSynapseApi
     title: Azure Synapse Backend API Adapter
   - id: syn-table
-    resource: src/goe/offload/microsoft/synapse_backend_table.py::BackendSynapseTable
+    resource: repo:src/goe/offload/microsoft/synapse_backend_table.py::BackendSynapseTable
     title: Azure Synapse Backend Table Adapter
 ---
 

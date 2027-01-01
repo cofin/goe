@@ -3,7 +3,9 @@ type: Task
 id: "vertebra-platform-cutover:t01"
 chapter_id: null
 title: "Switch Build Backend and Vertebra Dependencies"
-description: "Migrate pyproject.toml to uv_build, add vertebra-core>=0.8.0 and sqlspec>=0.74.2, remove retired SDKs, refresh uv.lock, and update dependency metadata tests."
+description: "Migrate pyproject.toml to uv_build, add vertebra-core>=0.8.0 and
+  sqlspec>=0.74.2, remove retired SDKs, refresh uv.lock, and update dependency
+  metadata tests."
 worksheet_format: compact
 status: stable
 state: completed
@@ -32,7 +34,7 @@ created_at: "2026-12-02T18:25:00Z"
 updated_at: "2026-12-02T18:25:00Z"
 sources:
   - id: pyproject
-    resource: "pyproject.toml::project"
+    resource: "repo:pyproject.toml::project"
     title: "GOE Build System and Dependency Manifest"
 tags:
   - packaging

@@ -7,10 +7,10 @@ disable-model-invocation: false
 # Review: SQLSpec Data Layer, SQLGlot AST Seam & Predicates (`SQL`)
 
 <!-- truth: start -->
-- Direct `oracledb` imports are restricted to `src/goe/persistence/oracle/`, `src/goe/offload/oracle/`, and `src/goe/persistence/registry.py` (`[oracledb-boundary]` in `tools/verify_architecture.py`).
+- Direct `oracledb` and `vertebra._oracle` imports are restricted to `src/goe/persistence/oracle/`, `src/goe/offload/oracle/`, `src/goe/offload/transport/arrow_extractor.py`, and `src/goe/persistence/registry.py` (`[oracledb-boundary]` in `tools/verify_architecture.py`); retired SDK imports fail `[retired-sdk-boundary]`.
 - Direct `sqlglot` imports are restricted to `src/goe/offload/sql_ast/` and `src/goe/offload/predicates/` (`[sqlglot-boundary]` in `tools/verify_architecture.py`); all callers use `DialectSqlEngine` (`src/goe/offload/sql_ast/dialect_engine.py`) or `PredicateCompiler` (`src/goe/offload/predicates/compiler.py`).
-- `OracleDatabaseRegistry` (`src/goe/persistence/registry.py`) pools `OracleSyncConfig` per role (`app`, `adm`, `repo`, `transport`), formats proxy users (`user[schema]`) in one place (`parse_oracle_proxy_user`), runs a single combined `ALTER SESSION` on connection creation, and piggybacks `conn.module`/`conn.action`/`conn.clientinfo` (`tag_oracle_session`).
-- `GOEOracleDialect` (`src/goe/offload/sql_ast/dialect_engine.py`) extends `sqlglot`'s Oracle dialect to parse and render `PARTITION ("P1")`, `SUBPARTITION ("SP1")`, and `AS OF SCN <int>` clauses.
+- `OracleDatabaseRegistry` (`src/goe/persistence/registry.py`) defaults sync/async pools to `vertebra.extensions.sqlspec.adapters.oracle` (pure-Rust TTC) with `sqlspec.adapters.oracledb` fallback for `thick_mode=True` and proxy DDL sessions (`connect_proxy`), formatting proxy users in one place and piggybacking session trace attributes.
+- `DialectSqlEngine` (`src/goe/offload/sql_ast/dialect_engine.py`) renders Oracle `PARTITION ("P1")`, `SUBPARTITION ("SP1")`, and `AS OF SCN <int>` clauses through `sqlglot` AST nodes; `MSSQLFrontendApi` and `SynapseBackendApi` connect via `vertebra.extensions.sqlspec.adapters.mssql.MSSQLSyncConfig`.
 - Direct `sqlglot.transpile(sql, read='oracle', write='bigquery')` is unsafe for schema/data mapping (`NUMBER(38,0)` -> `NUMERIC` overflow); always map types through `ColumnSpec`/`TYPE_REGISTRY` and compile predicates through `PredicateIR` + `PredicateCompiler`.
 <!-- truth: end -->
 

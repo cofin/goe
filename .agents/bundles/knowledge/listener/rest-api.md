@@ -1,7 +1,10 @@
 ---
 type: concept
 title: Listener REST API & MCP Architecture
-description: Native Vertebra application factory, vtb runtime verification, SecurityPlugin authentication, AgentPlugin MCP 2026-07-28 tools/resources/prompts/skills, ConfirmationGate, TelemetryPlugin, and endpoint catalog.
+description: Native Vertebra application factory, vtb runtime verification,
+  SecurityPlugin authentication, AgentPlugin MCP 2026-07-28
+  tools/resources/prompts/skills, ConfirmationGate, TelemetryPlugin, and
+  endpoint catalog.
 status: stable
 tags:
   - reference
@@ -20,16 +23,16 @@ verified:
     commit: 930a484
 sources:
   - id: listener-app
-    resource: src/goe/listener/app.py::create_app
+    resource: repo:src/goe/listener/app.py::create_app
     title: Native Vertebra Listener Application Factory
   - id: listener-mcp
-    resource: src/goe/listener/mcp.py::build_agent_plugin
+    resource: repo:src/goe/listener/mcp.py::build_agent_plugin
     title: AgentPlugin MCP Configuration and ConfirmationGate
   - id: listener-runtime
-    resource: src/goe/listener/runtime.py::verify_listener_runtime
+    resource: repo:src/goe/listener/runtime.py::verify_listener_runtime
     title: Vertebra Runtime Readiness Verifier and Launch Builders
   - id: listener-security
-    resource: src/goe/listener/security.py::build_security_plugin
+    resource: repo:src/goe/listener/security.py::build_security_plugin
     title: SecurityPlugin Shared-Token, IAP, and Rate-Limit Configuration
 ---
 

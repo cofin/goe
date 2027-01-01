@@ -13,13 +13,13 @@ disable-model-invocation: false
 - `OracleDatabaseRegistry` (`src/goe/persistence/registry.py`) defaults its synchronous `adm` and `app` pools plus its asynchronous `adm` Listener pool to `vertebra.extensions.sqlspec.adapters.oracle` (`OracleSyncConfig`, `OracleAsyncConfig`, `OraclePoolParams`) over pure-Rust TTC, falling back to `sqlspec.adapters.oracledb` for `thick_mode=True` and standalone `[proxy_schema]` DDL sessions via `connect_proxy`. Physical connections run `TRACEFILE_IDENTIFIER` setup once per client and piggyback `MODULE`, `ACTION`, `CLIENT_IDENTIFIER`, and `ECID` via TTC `set_session_attrs` (or `apply_oracle_session_trace_attributes` on `oracledb`).
 - `OracleRepositoryService` (`src/goe/persistence/oracle/oracle_repository.py`) runs `src/goe/persistence/sql/oracle_repo.sql` and server-side anonymous PL/SQL blocks constructing `offload_metadata_ot` and `JSON_TABLE`-backed `offload_partition_ntt` collections without client-side `conn.gettype()` reflection, binding scalar `OUT` parameters via `out_binds` on `vertebra._oracle` or `cursor.var(int)` on `oracledb`.
 - `MSSQLFrontendApi` (`src/goe/offload/microsoft/mssql_frontend_api.py`) and `SynapseBackendApi` (`src/goe/offload/microsoft/synapse_backend_api.py`) connect over pure-Rust TDS 7.4 via `vertebra.extensions.sqlspec.adapters.mssql` (`MSSQLSyncConfig`, `MSSQLPoolParams`) backed by `vertebra._mssql`.
-- `GOEOracleDialect` (`src/goe/offload/sql_ast/dialect_engine.py`) extends `sqlglot`'s Oracle dialect to parse and render `PARTITION ("P1")`, `SUBPARTITION ("SP1")`, and `AS OF SCN <int>` clauses. Direct `sqlglot.transpile(sql, read='oracle', write='bigquery')` is unsafe for schema/data mapping (`NUMBER(38,0)` -> `NUMERIC` overflow); map types through `ColumnSpec`/`TYPE_REGISTRY` and compile predicates through `PredicateIR` + `PredicateCompiler`.
+- `DialectSqlEngine` (`src/goe/offload/sql_ast/dialect_engine.py`) renders Oracle `PARTITION ("P1")`, `SUBPARTITION ("SP1")`, and `AS OF SCN <int>` clauses through `sqlglot` AST nodes. Direct `sqlglot.transpile(sql, read='oracle', write='bigquery')` is unsafe for schema/data mapping (`NUMBER(38,0)` -> `NUMERIC` overflow); map types through `ColumnSpec`/`TYPE_REGISTRY` and compile predicates through `PredicateIR` + `PredicateCompiler`.
 <!-- truth: end -->
 
 ## Workflow
 
 1. **Ground in Domain Seams & Knowledge**:
-   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.2 chapters before editing production modules:
+   - Read [Patterns & Seams](references/patterns-and-seams.md) and the linked OKF v0.3 chapters before editing production modules:
 - [Database & SQL Standards](../../bundles/knowledge/standards/database-and-sql.md)
 - [Oracle Frontend Adapter](../../bundles/knowledge/frontends/oracle.md)
 - [SQL Server Frontend Adapter](../../bundles/knowledge/frontends/sqlserver.md)

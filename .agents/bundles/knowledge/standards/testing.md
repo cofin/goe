@@ -1,7 +1,8 @@
 ---
 type: testing
 title: Testing & Quality Assurance Standards
-description: Unit testing guidelines, integration test harness, concurrency testing, and verification strategies.
+description: Unit testing guidelines, integration test harness, concurrency
+  testing, and verification strategies.
 status: stable
 tags:
   - guide
@@ -9,18 +10,18 @@ tags:
   - testing
   - pytest
 generated:
-  by: flow/0.26.0
-  at: "2026-11-01T15:25:00Z"
+  by: flow/0.40.0
+  at: "2026-12-31T21:00:00Z"
 verified:
   - by: agent:flow-setup
-    at: "2026-11-01T15:25:00Z"
-    commit: 02b9409
+    at: "2026-12-31T21:00:00Z"
+    commit: f8cc78a
 sources:
   - id: int-conftest
-    resource: tests/integration/conftest.py::pytest_collection_modifyitems
+    resource: repo:tests/integration/conftest.py::pytest_collection_modifyitems
     title: Offline-Safe Integration Test Collection Hook
   - id: listener-conftest
-    resource: tests/unit/listener/conftest.py::FakeOracleConnection
+    resource: repo:tests/unit/listener/conftest.py::FakeOracleConnection
     title: Offline Oracle Job Store Test Doubles
 ---
 
@@ -29,7 +30,7 @@ sources:
 <!-- truth: start -->
 - Always export `GOOGLE_API_USE_CLIENT_CERTIFICATE=false` before running `uv run pytest` so Google Cloud client imports do not invoke workstation mTLS helpers.
 - `tests/integration/conftest.py` keeps `pytest --collect-only` 100% offline-safe without `ORA_CONN` or live GCP credentials.[^int-conftest]
-- `tests/unit/listener/conftest.py` provides `FakeOracleConnection` and `FakeOracleCursor` for deterministic unit testing of `OracleJobStore`.[^listener-conftest]
+- `tests/unit/listener/conftest.py` provides `FakeOracleConnection` and `FakeOracleCursor` for deterministic unit testing of `GOEOracleQueueStore`.[^listener-conftest]
 <!-- truth: end -->
 
 ## Test Hierarchy

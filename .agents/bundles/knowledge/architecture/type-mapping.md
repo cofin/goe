@@ -1,7 +1,9 @@
 ---
 type: architecture
 title: Canonical Type Mapping System
-description: Immutable ColumnSpec value model, table-driven CanonicalTypeRegistry, adaptive sampling algorithms, and type conversion matrices.
+description: Immutable ColumnSpec value model, table-driven
+  CanonicalTypeRegistry, adaptive sampling algorithms, and type conversion
+  matrices.
 status: stable
 tags:
   - architecture
@@ -18,10 +20,10 @@ verified:
     commit: 02b9409
 sources:
   - id: column-spec
-    resource: src/goe/offload/schema/column_spec.py::ColumnSpec
+    resource: repo:src/goe/offload/schema/column_spec.py::ColumnSpec
     title: Immutable Canonical Column Specification
   - id: type-registry
-    resource: src/goe/offload/schema/type_registry.py::CanonicalTypeRegistry
+    resource: repo:src/goe/offload/schema/type_registry.py::CanonicalTypeRegistry
     title: Table-Driven Canonical Type Mapping Registry
 ---
 

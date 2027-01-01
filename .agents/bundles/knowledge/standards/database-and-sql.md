@@ -1,7 +1,9 @@
 ---
 type: concept
 title: Database & SQL Standards
-description: Unified DialectSqlEngine AST compilation, FrozenBaseStruct PredicateExpr IR, concurrent CrossDbValidator, and Vertebra SQLSpec Oracle/MSSQL adapter conventions.
+description: Unified DialectSqlEngine AST compilation, FrozenBaseStruct
+  PredicateExpr IR, concurrent CrossDbValidator, and Vertebra SQLSpec
+  Oracle/MSSQL adapter conventions.
 status: stable
 tags:
   - standards
@@ -21,16 +23,16 @@ verified:
     commit: 930a484
 sources:
   - id: dialect-engine
-    resource: src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
+    resource: repo:src/goe/offload/sql_ast/dialect_engine.py::DialectSqlEngine
     title: Unified Multi-Dialect SQLGlot AST Engine
   - id: pred-compiler
-    resource: src/goe/offload/predicates/compiler.py::PredicateCompiler
+    resource: repo:src/goe/offload/predicates/compiler.py::PredicateCompiler
     title: Multi-Dialect Predicate IR Compiler
   - id: validator
-    resource: src/goe/offload/validation/runner.py::CrossDbValidator
+    resource: repo:src/goe/offload/validation/runner.py::CrossDbValidator
     title: Concurrent Cross-Database Validator
   - id: ora-registry
-    resource: src/goe/persistence/registry.py::OracleDatabaseRegistry
+    resource: repo:src/goe/persistence/registry.py::OracleDatabaseRegistry
     title: Pooled Vertebra SQLSpec Oracle Database Registry
 ---
 
